@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectBinaryPath, PROVIDER_ORDER } from './detect.js';
+import { redactSecrets } from './security.js';
 import type { ProviderId, ProviderInfo, ProviderSelection } from './types.js';
 
 const DEFAULT_MAX_ARGV_BYTES = 32 * 1024;
@@ -130,7 +131,7 @@ async function prepareLargePromptFile(
   await mkdir(tmpDir, { recursive: true });
   const fileName = `prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.txt`;
   const absPath = path.join(tmpDir, fileName);
-  await writeFile(absPath, prompt, 'utf8');
+  await writeFile(absPath, prompt, { encoding: 'utf8', mode: 0o600 });
   return {
     absPath,
     relPath: path.posix.join('.trikly', 'tmp', fileName),
@@ -193,7 +194,7 @@ function formatArgsForLog(args: readonly string[]): string {
     .join(' ');
 }
 
-function formatDebugSummary(params: {
+export function formatDebugSummary(params: {
   provider: ProviderId;
   command: string;
   args: string[];
@@ -236,19 +237,26 @@ function formatDebugSummary(params: {
   if (params.note) {
     lines.push(`  note: ${params.note}`);
   }
-  return lines.join('\n');
+  return redactSecrets(lines.join('\n'));
 }
 
-async function appendDebugLog(cwd: string, summary: string): Promise<void> {
+export async function appendDebugLog(cwd: string, summary: string): Promise<void> {
   const stamp = new Date().toISOString();
-  const entry = `--- ${stamp} ---\n${summary}\n`;
+  const safeSummary = redactSecrets(summary);
+  const entry = `--- ${stamp} ---\n${safeSummary}\n`;
   if (process.env.TRIKLY_DEBUG === '1') {
     process.stderr.write(entry);
   }
   try {
     const dir = path.join(path.resolve(cwd), '.trikly');
+    const logPath = path.join(dir, 'debug.log');
     await mkdir(dir, { recursive: true });
-    await appendFile(path.join(dir, 'debug.log'), entry, 'utf8');
+    await appendFile(logPath, entry, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    // Tighten permissions on pre-existing debug.log files as well
+    await chmod(logPath, 0o600).catch(() => {});
   } catch {
     // Debug logging must never break execution.
   }

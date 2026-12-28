@@ -323,6 +323,13 @@ export async function runAgentLoop(
           );
         },
         onFallback: (from, to, reason) => {
+          // Finalize any active stream item from the failed provider and discard
+          // its partial text so it cannot contaminate or duplicate tool calls.
+          if (streamStarted) {
+            callbacks?.onStreamEnd?.(from, streamedText);
+          }
+          streamedText = '';
+          streamStarted = false;
           callbacks?.onFallback?.(from, to, reason);
           callbacks?.onLiveEvent?.({
             kind: 'provider_switch',
