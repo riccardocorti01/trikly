@@ -1,0 +1,13 @@
+node_modules/
+dist/
+references/
+.trikly/checkpoints/
+.trikly/sandboxes/
+.trikly/sessions/
+.trikly/tmp/
+.trikly/session.json
+.trikly/debug.log
+.env
+.env.*
+.DS_Store
+*.log
