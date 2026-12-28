@@ -112,8 +112,14 @@ export async function loadPermissionRules(cwd: string): Promise<PermissionRules>
 }
 
 function getActionSubject(tool: ToolName, args: Record<string, unknown>): string {
-  if (tool === 'apply_edit' && typeof args.path === 'string') {
+  if ((tool === 'apply_edit' || tool === 'read_file') && typeof args.path === 'string') {
     return `${tool}:${args.path}`;
+  }
+  if (tool === 'list_files' && typeof args.dir === 'string') {
+    return `${tool}:${args.dir}`;
+  }
+  if (tool === 'search_code' && typeof args.query === 'string') {
+    return `${tool}:${args.query}`;
   }
   if (tool === 'run_command' && typeof args.command === 'string') {
     return `${tool}:${args.command}`;
@@ -131,15 +137,28 @@ function matchesRule(rule: string, tool: ToolName, subject: string): boolean {
   return subject === trimmed || subject.includes(trimmed);
 }
 
-function isSensitivePath(rawPath: string): boolean {
-  const normalized = rawPath.split(path.sep).join('/').toLowerCase();
+export function isSensitivePath(rawPath: string): boolean {
+  const normalized = rawPath
+    .split(path.sep)
+    .join('/')
+    .replace(/^(?:\.\/)+/, '')
+    .toLowerCase();
+  const base = path.posix.basename(normalized);
   return (
     normalized === '.git' ||
     normalized.startsWith('.git/') ||
     normalized.includes('/.git/') ||
     normalized === '.env' ||
     normalized.startsWith('.env.') ||
-    normalized.includes('/.env')
+    normalized.includes('/.env') ||
+    normalized === '.trikly/settings.json' ||
+    normalized === '.trikly/hooks.json' ||
+    normalized === '.npmrc' ||
+    normalized.endsWith('/.npmrc') ||
+    base === 'id_rsa' ||
+    base === 'id_ed25519' ||
+    base.endsWith('.pem') ||
+    base.endsWith('.key')
   );
 }
 
@@ -178,6 +197,22 @@ export function evaluateToolPermission(params: {
       return {
         decision: 'deny',
         reason: `modifica bloccata su file sensibile (${args.path}) in modalità ${mode}`,
+      };
+    }
+    return {
+      decision: 'ask',
+      reason: `attenzione: modifica su file sensibile (${args.path})`,
+    };
+  }
+
+  if (tool === 'read_file' && typeof args.path === 'string' && isSensitivePath(args.path)) {
+    const explicitlyAllowed = rules.allow.some((rule) =>
+      matchesRule(rule, tool, subject),
+    );
+    if (!explicitlyAllowed) {
+      return {
+        decision: 'deny',
+        reason: `lettura bloccata su file sensibile (${args.path})`,
       };
     }
   }

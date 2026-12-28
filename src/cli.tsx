@@ -3,29 +3,29 @@ import { spawn } from 'node:child_process';
 import { render } from 'ink';
 import { loadLocaleSync } from './core/i18n.js';
 import type { ProviderSelection } from './core/types.js';
+import { VERSION } from './core/version.js';
 import { App } from './ui/App.js';
 
-const VERSION = '0.1.0';
-
 function printHelp(): void {
-  console.log(`trikly v${VERSION} — Agente di coding da terminale (TUI)
+  console.log(`trikly v${VERSION} — Terminal coding agent TUI
 
-Uso:
-  trikly [opzioni]
+Usage:
+  trikly [options]
 
-Opzioni:
-  --auto                     Approva automaticamente modifiche e comandi shell
-  --provider <nome>          Provider iniziale: agy | claude | codex | auto
-  -v, --version              Mostra la versione
-  -h, --help                 Mostra questa guida
+Options:
+  --auto                          Auto-approve edits, shell commands, and commits
+  --provider <name>               Initial provider: agy | claude | codex | auto
+  -v, --version                   Print version and exit
+  -h, --help                      Show this help message
 
-Comandi slash interni:
-  /providers                 Stato dettagliato dei CLI (agy, claude, codex)
-  /use <agy|claude|codex|auto> Cambia provider attivo
-  /diff                      Mostra l'ultima modifica
-  /undo                      Ripristina l'ultimo file modificato
-  /clear                     Pulisce la vista
-  /exit                      Salva ed esce`);
+Key slash commands (inside the TUI):
+  /providers                      Inspect detected CLIs (agy, claude, codex)
+  /use <agy|claude|codex|auto>    Switch active CLI provider
+  /permissions [mode]             Switch mode: manual | acceptEdits | plan | auto
+  /plan | /code | /review         Run specialized sub-agent roles
+  /diff | /commit | /undo         Git helpers and atomic checkpoint restore
+  /help                           List all available slash commands
+  /exit                           Save session and exit`);
 }
 
 function isProviderSelection(value: string): value is ProviderSelection {
@@ -59,7 +59,7 @@ for (let i = 0; i < args.length; i++) {
     const next = args[i + 1]?.toLowerCase();
     if (!next || !isProviderSelection(next)) {
       console.error(
-        'Errore: --provider richiede uno tra: agy, claude, codex, auto',
+        'Error: --provider requires one of: agy, claude, codex, auto',
       );
       process.exit(1);
     }
@@ -71,12 +71,16 @@ for (let i = 0; i < args.length; i++) {
     const value = arg.slice('--provider='.length).toLowerCase();
     if (!isProviderSelection(value)) {
       console.error(
-        'Errore: --provider richiede uno tra: agy, claude, codex, auto',
+        'Error: --provider requires one of: agy, claude, codex, auto',
       );
       process.exit(1);
     }
     initialProvider = value;
     continue;
+  }
+  if (arg && arg.startsWith('-')) {
+    console.error(`Error: unknown option "${arg}". Run "trikly --help" for usage.`);
+    process.exit(1);
   }
 }
 

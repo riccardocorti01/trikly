@@ -4,7 +4,10 @@ import { t } from './i18n.js';
 import { loadProjectMemory, TRIKLY_MEMORY_FILE } from './memory.js';
 import type { SessionManager } from './session.js';
 import { buildActiveSkillsPrompt } from './skills.js';
-import { resolveSafePath } from './tools.js';
+import {
+  resolveSafeRealPath,
+  toCanonicalRelativePosix,
+} from './security.js';
 
 const MAX_PINNED_FILE_BYTES = 128 * 1024;
 const MAX_PINNED_CHARS = 12_000;
@@ -48,8 +51,8 @@ export async function loadPinnedFile(
   targetPath: string,
 ): Promise<{ ok: true; file: LoadedPinnedFile } | { ok: false; reason: string }> {
   try {
-    const absPath = resolveSafePath(cwd, targetPath);
-    const relPath = path.relative(path.resolve(cwd), absPath).split(path.sep).join('/');
+    const absPath = await resolveSafeRealPath(cwd, targetPath);
+    const relPath = toCanonicalRelativePosix(cwd, absPath);
     const info = await stat(absPath);
 
     if (!info.isFile()) {

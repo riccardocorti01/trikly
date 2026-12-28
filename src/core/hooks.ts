@@ -2,6 +2,9 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { t } from './i18n.js';
+import { sanitizeChildEnv } from './security.js';
+
+const MAX_HOOK_OUTPUT_BYTES = 256 * 1024;
 
 export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'Stop';
 
@@ -93,7 +96,7 @@ function executeSingleHook(
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
-        ...process.env,
+        ...sanitizeChildEnv(process.env),
         TRIKLY_HOOK_EVENT: event,
         TRIKLY_TOOL_NAME: toolName ?? '',
         TRIKLY_HOOK_PAYLOAD: JSON.stringify(payload),
@@ -107,10 +110,14 @@ function executeSingleHook(
     }, 15_000);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+      if (stdout.length < MAX_HOOK_OUTPUT_BYTES) {
+        stdout += chunk.toString('utf8').slice(0, MAX_HOOK_OUTPUT_BYTES - stdout.length);
+      }
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+      if (stderr.length < MAX_HOOK_OUTPUT_BYTES) {
+        stderr += chunk.toString('utf8').slice(0, MAX_HOOK_OUTPUT_BYTES - stderr.length);
+      }
     });
     child.on('error', (err) => {
       if (settled) return;
