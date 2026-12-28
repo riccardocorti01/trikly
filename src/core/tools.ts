@@ -6,9 +6,16 @@ import { createTwoFilesPatch } from 'diff';
 import type { CheckpointManager } from './checkpoint.js';
 import {
   evaluateToolPermission,
+  isSensitivePath,
   type PermissionMode,
   type PermissionRules,
 } from './permissions.js';
+import {
+  resolveSafePathLexical,
+  resolveSafeRealPath,
+  sanitizeChildEnv,
+  toCanonicalRelativePosix,
+} from './security.js';
 import type { SessionManager } from './session.js';
 import type {
   PendingApprovalInput,
@@ -27,6 +34,7 @@ export const IGNORED_DIRS = new Set([
 
 const MAX_FILE_READ_BYTES = 512 * 1024;
 const MAX_LINE_OUTPUT = 400;
+const MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 
 export interface ToolContext {
   cwd: string;
@@ -61,20 +69,11 @@ export function formatColoredDiff(unifiedDiff: string): string {
 }
 
 export function resolveSafePath(cwd: string, targetPath: string): string {
-  const root = path.resolve(cwd);
-  const resolved = path.resolve(root, targetPath);
-  const relative = path.relative(root, resolved);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(
-      `Percorso fuori dalla directory di lavoro non consentito: ${targetPath}`,
-    );
-  }
-  return resolved;
+  return resolveSafePathLexical(cwd, targetPath);
 }
 
 function toPosixRelative(cwd: string, absPath: string): string {
-  const rel = path.relative(path.resolve(cwd), absPath);
-  return (rel || '.').split(path.sep).join('/');
+  return toCanonicalRelativePosix(cwd, absPath);
 }
 
 function isLikelyBinary(buffer: Buffer): boolean {
@@ -90,8 +89,39 @@ function isLikelyBinary(buffer: Buffer): boolean {
 export async function listFiles(
   cwd: string,
   args: { dir?: string; maxDepth?: number; maxEntries?: number } = {},
+  permCtx?: Pick<ToolContext, 'autoApprove' | 'permissionMode' | 'permissionRules'>,
 ): Promise<ToolResult> {
-  const targetDir = args.dir ? resolveSafePath(cwd, args.dir) : path.resolve(cwd);
+  let targetDir: string;
+  try {
+    targetDir = args.dir
+      ? await resolveSafeRealPath(cwd, args.dir)
+      : path.resolve(cwd);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      name: 'list_files',
+      ok: false,
+      output: `Errore list_files: ${message}`,
+    };
+  }
+  const relDir = toPosixRelative(cwd, targetDir);
+  if (permCtx) {
+    const mode: PermissionMode =
+      permCtx.permissionMode ?? (permCtx.autoApprove ? 'auto' : 'manual');
+    const perm = evaluateToolPermission({
+      mode,
+      tool: 'list_files',
+      args: { dir: relDir },
+      rules: permCtx.permissionRules,
+    });
+    if (perm.decision === 'deny') {
+      return {
+        name: 'list_files',
+        ok: false,
+        output: `list_files bloccato su ${relDir}: ${perm.reason ?? 'permesso negato'}.`,
+      };
+    }
+  }
   const maxDepth = typeof args.maxDepth === 'number' ? Math.max(1, args.maxDepth) : 4;
   const maxEntries =
     typeof args.maxEntries === 'number' ? Math.max(10, args.maxEntries) : 300;
@@ -170,6 +200,7 @@ export async function listFiles(
 export async function readFileTool(
   cwd: string,
   args: { path: string; startLine?: number; endLine?: number },
+  permCtx?: Pick<ToolContext, 'autoApprove' | 'permissionMode' | 'permissionRules'>,
 ): Promise<ToolResult> {
   if (!args.path || typeof args.path !== 'string') {
     return {
@@ -180,8 +211,26 @@ export async function readFileTool(
   }
 
   try {
-    const absPath = resolveSafePath(cwd, args.path);
+    const absPath = await resolveSafeRealPath(cwd, args.path);
     const relPath = toPosixRelative(cwd, absPath);
+    if (permCtx) {
+      const mode: PermissionMode =
+        permCtx.permissionMode ?? (permCtx.autoApprove ? 'auto' : 'manual');
+      const perm = evaluateToolPermission({
+        mode,
+        tool: 'read_file',
+        args: { path: relPath },
+        rules: permCtx.permissionRules,
+      });
+      if (perm.decision === 'deny') {
+        return {
+          name: 'read_file',
+          ok: false,
+          filePath: relPath,
+          output: `Lettura bloccata su ${relPath}: ${perm.reason ?? 'permesso negato'}.`,
+        };
+      }
+    }
     const info = await stat(absPath);
     if (!info.isFile()) {
       return {
@@ -250,6 +299,7 @@ export async function readFileTool(
 export async function searchCode(
   cwd: string,
   args: { query: string; isRegex?: boolean; maxResults?: number },
+  permCtx?: Pick<ToolContext, 'autoApprove' | 'permissionMode' | 'permissionRules'>,
 ): Promise<ToolResult> {
   if (!args.query || typeof args.query !== 'string') {
     return {
@@ -257,6 +307,26 @@ export async function searchCode(
       ok: false,
       output: 'Parametro "query" mancante per search_code.',
     };
+  }
+
+  const mode: PermissionMode = permCtx
+    ? (permCtx.permissionMode ?? (permCtx.autoApprove ? 'auto' : 'manual'))
+    : 'auto';
+
+  if (permCtx) {
+    const perm = evaluateToolPermission({
+      mode,
+      tool: 'search_code',
+      args: { query: args.query },
+      rules: permCtx.permissionRules,
+    });
+    if (perm.decision === 'deny') {
+      return {
+        name: 'search_code',
+        ok: false,
+        output: `search_code bloccato: ${perm.reason ?? 'permesso negato'}.`,
+      };
+    }
   }
 
   const maxResults =
@@ -302,12 +372,22 @@ export async function searchCode(
       if (!entry.isFile()) continue;
 
       try {
+        const relPath = toPosixRelative(cwd, fullPath);
+        if (isSensitivePath(relPath)) continue;
+        if (permCtx) {
+          const filePerm = evaluateToolPermission({
+            mode,
+            tool: 'read_file',
+            args: { path: relPath },
+            rules: permCtx.permissionRules,
+          });
+          if (filePerm.decision === 'deny') continue;
+        }
         const info = await stat(fullPath);
         if (info.size > MAX_FILE_READ_BYTES) continue;
         const buf = await readFile(fullPath);
         if (isLikelyBinary(buf)) continue;
 
-        const relPath = toPosixRelative(cwd, fullPath);
         const lines = buf.toString('utf8').split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i] ?? '';
@@ -326,7 +406,8 @@ export async function searchCode(
   }
 
   try {
-    await walk(path.resolve(cwd));
+    const canonicalRoot = await resolveSafeRealPath(cwd, '.');
+    await walk(canonicalRoot);
     if (matches.length === 0) {
       return {
         name: 'search_code',
@@ -377,7 +458,7 @@ export async function applyEdit(
   }
 
   try {
-    const absPath = resolveSafePath(ctx.cwd, args.path);
+    const absPath = await resolveSafeRealPath(ctx.cwd, args.path);
     const relPath = toPosixRelative(ctx.cwd, absPath);
     const previousContent = await readFile(absPath, 'utf8');
 
@@ -563,6 +644,8 @@ export async function runCommand(
   return new Promise<ToolResult>((resolve) => {
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let settled = false;
     let killTimer: NodeJS.Timeout | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
@@ -571,7 +654,7 @@ export async function runCommand(
       cwd: ctx.cwd,
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env: sanitizeChildEnv(process.env),
     });
 
     const cleanup = (): void => {
@@ -606,11 +689,27 @@ export async function runCommand(
     }, timeoutMs);
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+      if (stdoutTruncated) return;
+      const text = chunk.toString('utf8');
+      if (stdout.length + text.length > MAX_COMMAND_OUTPUT_BYTES) {
+        stdout += text.slice(0, Math.max(0, MAX_COMMAND_OUTPUT_BYTES - stdout.length));
+        stdout += '\n… [stdout truncated at 1 MB]';
+        stdoutTruncated = true;
+      } else {
+        stdout += text;
+      }
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+      if (stderrTruncated) return;
+      const text = chunk.toString('utf8');
+      if (stderr.length + text.length > MAX_COMMAND_OUTPUT_BYTES) {
+        stderr += text.slice(0, Math.max(0, MAX_COMMAND_OUTPUT_BYTES - stderr.length));
+        stderr += '\n… [stderr truncated at 1 MB]';
+        stderrTruncated = true;
+      } else {
+        stderr += text;
+      }
     });
 
     child.on('error', async (err) => {
@@ -690,7 +789,7 @@ export async function undoLastEdit(
   }
 
   try {
-    const absPath = resolveSafePath(ctx.cwd, snapshot.filePath);
+    const absPath = await resolveSafeRealPath(ctx.cwd, snapshot.filePath);
     await writeFile(absPath, snapshot.previousContent, 'utf8');
     ctx.session.setLastUndo(null);
     ctx.session.addAction(
@@ -725,34 +824,46 @@ export async function executeTool(
 ): Promise<ToolResult> {
   switch (call.name) {
     case 'list_files':
-      return listFiles(ctx.cwd, {
-        dir: typeof call.args.dir === 'string' ? call.args.dir : undefined,
-        maxDepth:
-          typeof call.args.maxDepth === 'number' ? call.args.maxDepth : undefined,
-        maxEntries:
-          typeof call.args.maxEntries === 'number'
-            ? call.args.maxEntries
-            : undefined,
-      });
+      return listFiles(
+        ctx.cwd,
+        {
+          dir: typeof call.args.dir === 'string' ? call.args.dir : undefined,
+          maxDepth:
+            typeof call.args.maxDepth === 'number' ? call.args.maxDepth : undefined,
+          maxEntries:
+            typeof call.args.maxEntries === 'number'
+              ? call.args.maxEntries
+              : undefined,
+        },
+        ctx,
+      );
     case 'read_file':
-      return readFileTool(ctx.cwd, {
-        path: String(call.args.path ?? ''),
-        startLine:
-          typeof call.args.startLine === 'number'
-            ? call.args.startLine
-            : undefined,
-        endLine:
-          typeof call.args.endLine === 'number' ? call.args.endLine : undefined,
-      });
+      return readFileTool(
+        ctx.cwd,
+        {
+          path: String(call.args.path ?? ''),
+          startLine:
+            typeof call.args.startLine === 'number'
+              ? call.args.startLine
+              : undefined,
+          endLine:
+            typeof call.args.endLine === 'number' ? call.args.endLine : undefined,
+        },
+        ctx,
+      );
     case 'search_code':
-      return searchCode(ctx.cwd, {
-        query: String(call.args.query ?? ''),
-        isRegex: call.args.isRegex === true,
-        maxResults:
-          typeof call.args.maxResults === 'number'
-            ? call.args.maxResults
-            : undefined,
-      });
+      return searchCode(
+        ctx.cwd,
+        {
+          query: String(call.args.query ?? ''),
+          isRegex: call.args.isRegex === true,
+          maxResults:
+            typeof call.args.maxResults === 'number'
+              ? call.args.maxResults
+              : undefined,
+        },
+        ctx,
+      );
     case 'apply_edit':
       return applyEdit(ctx, {
         path: String(call.args.path ?? ''),
