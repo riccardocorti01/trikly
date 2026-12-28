@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${TRIKLY_REPO_URL:-https://github.com/<riccardocorti01>/trikly.git}"
+REPO_URL="${TRIKLY_REPO_URL:-https://github.com/riccardocorti01/trikly.git}"
 INSTALL_DIR="${TRIKLY_DIR:-$HOME/.trikly-cli}"
 
 info() {
