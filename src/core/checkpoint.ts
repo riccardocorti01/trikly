@@ -1,5 +1,6 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { resolveSafeRealPath } from './security.js';
 
 export interface CheckpointFileEntry {
   filePath: string;
@@ -59,14 +60,8 @@ function isGitPath(relPath: string): boolean {
   );
 }
 
-function resolveInsideCwd(cwd: string, targetPath: string): string {
-  const root = path.resolve(cwd);
-  const resolved = path.resolve(root, targetPath);
-  const relative = path.relative(root, resolved);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(`Percorso checkpoint non valido: ${targetPath}`);
-  }
-  return resolved;
+async function resolveInsideCwd(cwd: string, targetPath: string): Promise<string> {
+  return resolveSafeRealPath(cwd, targetPath);
 }
 
 export class CheckpointManager {
@@ -117,7 +112,10 @@ export class CheckpointManager {
     await mkdir(turnDir, { recursive: true });
 
     const backupFile = `${turn.files.length}.bak`;
-    await writeFile(path.join(turnDir, backupFile), originalContent, 'utf8');
+    await writeFile(path.join(turnDir, backupFile), originalContent, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
 
     turn.capturedPaths.add(normalized);
     turn.files.push({
@@ -222,16 +220,24 @@ export class CheckpointManager {
     const restoredFiles: string[] = [];
 
     try {
+      // Pre-validate all paths and load all backups before mutating workspace files
+      const restorePlan: Array<{
+        filePath: string;
+        absTarget: string;
+        content: string;
+      }> = [];
       for (const fileEntry of target.files) {
         if (isGitPath(fileEntry.filePath)) continue;
-        const absTarget = resolveInsideCwd(this.cwd, fileEntry.filePath);
-        const content = await readFile(
-          path.join(turnDir, fileEntry.backupFile),
-          'utf8',
-        );
-        await mkdir(path.dirname(absTarget), { recursive: true });
-        await writeFile(absTarget, content, 'utf8');
-        restoredFiles.push(fileEntry.filePath);
+        const absTarget = await resolveInsideCwd(this.cwd, fileEntry.filePath);
+        const absBackup = await resolveSafeRealPath(turnDir, fileEntry.backupFile);
+        const content = await readFile(absBackup, 'utf8');
+        restorePlan.push({ filePath: fileEntry.filePath, absTarget, content });
+      }
+
+      for (const item of restorePlan) {
+        await mkdir(path.dirname(item.absTarget), { recursive: true });
+        await writeFile(item.absTarget, item.content, 'utf8');
+        restoredFiles.push(item.filePath);
       }
 
       const remaining = index.filter((entry) => entry.id !== target.id);

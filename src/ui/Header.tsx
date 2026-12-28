@@ -9,6 +9,7 @@ import type {
   ProviderInfo,
   ProviderSelection,
 } from '../core/types.js';
+import { VERSION } from '../core/version.js';
 import { Mascot, type MascotMood } from './Mascot.js';
 
 export interface HeaderProps {
@@ -83,7 +84,7 @@ export function Header({
   mood,
   compact,
   statusText = t('status.ready'),
-  version = '0.1.0',
+  version = VERSION,
 }: HeaderProps) {
   const { stdout } = useStdout();
   const [columns, setColumns] = useState<number>(stdout.columns ?? 80);

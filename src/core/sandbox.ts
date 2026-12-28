@@ -3,6 +3,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { CheckpointManager } from './checkpoint.js';
+import { resolveSafeRealPath } from './security.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,14 +30,37 @@ function makeSandboxId(): string {
   return `${stamp}-${rand}`;
 }
 
-function resolveInside(root: string, relPath: string): string {
-  const resolvedRoot = path.resolve(root);
-  const resolved = path.resolve(resolvedRoot, relPath);
-  const rel = path.relative(resolvedRoot, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Percorso fuori dalla directory: ${relPath}`);
-  }
-  return resolved;
+async function resolveInside(root: string, relPath: string): Promise<string> {
+  return resolveSafeRealPath(root, relPath);
+}
+
+export function parsePorcelainChangedFiles(stdout: string): string[] {
+  return stdout
+    .split(/\r?\n/)
+    .filter((line) => line.length >= 4)
+    .filter((line) => {
+      const statusCode = line.slice(0, 2);
+      // Skip deleted entries that cannot be read as files on apply
+      return !statusCode.includes('D');
+    })
+    .map((line) => {
+      let rawPath = line.slice(3).trim();
+      // Handle rename syntax: "old -> new"
+      if (rawPath.includes(' -> ')) {
+        rawPath = rawPath.split(' -> ').pop()?.trim() ?? rawPath;
+      }
+      // Strip surrounding quotes if git quoted a path with spaces
+      if (rawPath.startsWith('"') && rawPath.endsWith('"')) {
+        rawPath = rawPath.slice(1, -1);
+      }
+      return rawPath;
+    })
+    .filter(
+      (file) =>
+        file.length > 0 &&
+        !file.startsWith('.trikly/') &&
+        !file.startsWith('.git/'),
+    );
 }
 
 export class SandboxManager {
@@ -104,15 +128,7 @@ export class SandboxManager {
         ['status', '--porcelain'],
         { cwd: entry.dirPath, windowsHide: true },
       );
-      const changed = stdout
-        .split(/\r?\n/)
-        .map((line) => line.slice(3).trim())
-        .filter(
-          (file) =>
-            file.length > 0 &&
-            !file.startsWith('.trikly/') &&
-            !file.startsWith('.git/'),
-        );
+      const changed = parsePorcelainChangedFiles(stdout);
 
       entry.changedFiles = changed;
       await this.writeIndex(index);
@@ -158,8 +174,8 @@ export class SandboxManager {
         if (relFile.startsWith('.git/') || relFile.startsWith('.trikly/')) {
           continue;
         }
-        const srcPath = resolveInside(entry.dirPath, relFile);
-        const dstPath = resolveInside(this.cwd, relFile);
+        const srcPath = await resolveInside(entry.dirPath, relFile);
+        const dstPath = await resolveInside(this.cwd, relFile);
         const nextContent = await readFile(srcPath, 'utf8');
 
         try {
