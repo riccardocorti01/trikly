@@ -3,29 +3,39 @@ import { spawn } from 'node:child_process';
 import { render } from 'ink';
 import { loadLocaleSync } from './core/i18n.js';
 import type { ProviderSelection } from './core/types.js';
+import { APP_VERSION } from './core/version.js';
 import { App } from './ui/App.js';
 
-const VERSION = '0.1.0';
+const VERSION = APP_VERSION;
 
 function printHelp(): void {
-  console.log(`trikly v${VERSION} — Agente di coding da terminale (TUI)
+  console.log(`trikly v${VERSION} — AI Coding Agent with native multi-agent capabilities
 
-Uso:
-  trikly [opzioni]
+Usage:
+  trikly [options]
 
-Opzioni:
-  --auto                     Approva automaticamente modifiche e comandi shell
-  --provider <nome>          Provider iniziale: agy | claude | codex | auto
-  -v, --version              Mostra la versione
-  -h, --help                 Mostra questa guida
+Options:
+  --auto                       Start in auto permission mode (dangerous patterns stay blocked)
+  --provider <name>            Initial provider: agy | claude | codex | auto
+  -v, --version                Print version
+  -h, --help                   Show this help
 
-Comandi slash interni:
-  /providers                 Stato dettagliato dei CLI (agy, claude, codex)
-  /use <agy|claude|codex|auto> Cambia provider attivo
-  /diff                      Mostra l'ultima modifica
-  /undo                      Ripristina l'ultimo file modificato
-  /clear                     Pulisce la vista
-  /exit                      Salva ed esce`);
+Key slash commands:
+  /workflow <goal>             Full cycle: analyze -> plan -> approve -> execute -> verify -> fix -> review
+  /verify [kinds]              Run project verification (typecheck, test, build, lint)
+  /plan <goal>                 Read-only planner role
+  /code [instruction]          Coder role with PatchEngine + checkpoints
+  /review [note]               Read-only reviewer role
+  /arena <task>                Compare available providers in parallel
+  /sandbox <task|list|apply>   Isolated Git worktree execution
+  /providers                   Inspect detected local CLIs (agy, claude, codex)
+  /use <agy|claude|codex|auto> Select active provider
+  /permissions [mode]          Set permission mode (manual|acceptEdits|plan|auto)
+  /trust [status|grant|revoke] Manage Workspace Trust
+  /undo [id]                   Restore checkpoint atomically
+  /doctor                      Run environment diagnostics
+  /help                        Full slash command list
+  /exit                        Save session and exit`);
 }
 
 function isProviderSelection(value: string): value is ProviderSelection {

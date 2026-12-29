@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { redactSecrets } from './secrets.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -33,10 +34,10 @@ export async function getGitDiff(
       maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
     });
-    return { ok: true, diff: stdout.trimEnd() };
+    return { ok: true, diff: redactSecrets(stdout.trimEnd()) };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, diff: '', error: message };
+    return { ok: false, diff: '', error: redactSecrets(message) };
   }
 }
 

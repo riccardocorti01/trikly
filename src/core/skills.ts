@@ -293,6 +293,25 @@ function normalizeGitHubUrl(input: string): { url: string; name: string } | null
   return null;
 }
 
+export function buildSkillCloneArgs(
+  url: string,
+  targetDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const nullHooksPath = platform === 'win32' ? 'NUL' : '/dev/null';
+  return [
+    'clone',
+    '--depth',
+    '1',
+    '--config',
+    `core.hooksPath=${nullHooksPath}`,
+    '--config',
+    'core.symlinks=false',
+    url,
+    targetDir,
+  ];
+}
+
 export async function installSkillFromGitHub(
   cwd: string,
   repoOrUrl: string,
@@ -315,15 +334,7 @@ export async function installSkillFromGitHub(
   try {
     await execFileAsync(
       'git',
-      [
-        'clone',
-        '--depth',
-        '1',
-        '--config',
-        'core.hooksPath=/dev/null',
-        parsed.url,
-        targetDir,
-      ],
+      buildSkillCloneArgs(parsed.url, targetDir),
       { timeout: 30_000, windowsHide: true },
     );
   } catch (err: unknown) {

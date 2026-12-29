@@ -34,7 +34,11 @@ export function ApprovalPrompt({ approval }: ApprovalPromptProps) {
             ? t('approval.commandTitle')
             : approval.kind === 'commit'
               ? t('approval.commitTitle')
-              : t('approval.skillTitle', { name: approval.skillName })}
+              : approval.kind === 'trust'
+                ? t('approval.trustTitle')
+                : approval.kind === 'plan'
+                  ? t('approval.planTitle', { count: approval.taskCount })
+                  : t('approval.skillTitle', { name: approval.skillName })}
       </Text>
 
       {approval.kind === 'edit' ? (
@@ -63,6 +67,22 @@ export function ApprovalPrompt({ approval }: ApprovalPromptProps) {
           {approval.statusSummary ? (
             <Text dimColor>{approval.statusSummary}</Text>
           ) : null}
+        </Box>
+      ) : approval.kind === 'trust' ? (
+        <Box flexDirection="column" marginTop={0}>
+          <Text color="#d97706" wrap="truncate-end">
+            {t('approval.trustHint', {
+              count: approval.hooksCount,
+              cwd: approval.cwd,
+            })}
+          </Text>
+        </Box>
+      ) : approval.kind === 'plan' ? (
+        <Box flexDirection="column" marginTop={0}>
+          <Text color="#a855f7" bold>
+            {approval.summary}
+          </Text>
+          <Text dimColor>{approval.preview}</Text>
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={0}>

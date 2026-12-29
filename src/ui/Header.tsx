@@ -3,6 +3,7 @@ import path from 'node:path';
 import { useEffect, useState } from 'react';
 import { Box, Text, useStdout } from 'ink';
 import { t } from '../core/i18n.js';
+import { APP_VERSION } from '../core/version.js';
 import type { PermissionMode } from '../core/permissions.js';
 import type {
   ProviderId,
@@ -83,7 +84,7 @@ export function Header({
   mood,
   compact,
   statusText = t('status.ready'),
-  version = '0.1.0',
+  version = APP_VERSION,
 }: HeaderProps) {
   const { stdout } = useStdout();
   const [columns, setColumns] = useState<number>(stdout.columns ?? 80);

@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { redactSecrets } from './secrets.js';
 import type {
   ProviderId,
   ProviderSelection,
@@ -167,7 +168,7 @@ export class SessionManager {
   ): void {
     const entry: SessionMessage = {
       role,
-      content,
+      content: redactSecrets(content),
       timestamp: new Date().toISOString(),
     };
     if (provider) {
@@ -193,7 +194,7 @@ export class SessionManager {
     const entry: SessionAction = {
       type,
       name,
-      summary,
+      summary: redactSecrets(summary),
       ok,
       timestamp: new Date().toISOString(),
     };

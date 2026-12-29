@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, useApp, useInput, useStdout } from 'ink';
 import { runAgentLoop, type LiveEventPayload } from '../core/agent.js';
+import { EngineSession } from '../engine/session.js';
 import {
   formatArenaComparison,
   pickArenaEntry,
@@ -22,7 +23,17 @@ import {
   getGitDiff,
   getGitStatus,
 } from '../core/git.js';
-import { formatHooksSummary, loadHooksConfig } from '../core/hooks.js';
+import {
+  countConfiguredHooks,
+  formatHooksSummary,
+  loadHooksConfig,
+} from '../core/hooks.js';
+import {
+  getWorkspaceTrustStatus,
+  normalizeWorkspacePath,
+  revokeWorkspaceTrust,
+  trustWorkspace,
+} from '../core/trust.js';
 import {
   getLocale,
   getLocaleDisplayName,
@@ -39,6 +50,7 @@ import {
 import {
   describePermissionMode,
   isPermissionMode,
+  loadPermissionRules,
   nextPermissionMode,
   type PermissionMode,
 } from '../core/permissions.js';
@@ -74,6 +86,7 @@ import { LiveStatus } from './LiveStatus.js';
 import type { MascotMood } from './Mascot.js';
 import { PromptInput } from './PromptInput.js';
 import { StatusBar } from './StatusBar.js';
+import { runTuiVerification, runTuiWorkflow } from './workflowRunner.js';
 
 export interface AppProps {
   cwd: string;
@@ -118,6 +131,11 @@ function toolToActivity(toolName: ToolName): LiveActivity {
     case 'search_code':
       return 'reading';
     case 'apply_edit':
+    case 'create_file':
+    case 'edit_file':
+    case 'delete_file':
+    case 'rename_file':
+    case 'apply_patch':
     case 'undo_last_edit':
       return 'editing';
     case 'run_command':
@@ -392,12 +410,26 @@ export function App({
       } else {
         appendSystem('warning', t('sys.noClis'));
       }
+
+      const hooksCfg = await loadHooksConfig(cwd);
+      const hooksCount = countConfiguredHooks(hooksCfg);
+      if (hooksCount > 0) {
+        const trustStatus = await getWorkspaceTrustStatus(cwd);
+        if (!trustStatus.trusted) {
+          appendSystem(
+            'warning',
+            trustStatus.reason === 'hooks_changed'
+              ? t('trust.hooksChanged', { count: hooksCount })
+              : t('trust.hooksBlocked', { count: hooksCount }),
+          );
+        }
+      }
     })();
 
     return () => {
       mounted = false;
     };
-  }, [session, initialProvider, refreshProviders, appendSystem]);
+  }, [session, cwd, initialProvider, refreshProviders, appendSystem]);
 
   const requestApproval = useCallback(
     (approval: PendingApprovalInput): Promise<boolean> => {
@@ -518,6 +550,13 @@ export function App({
           : `${roleTag}${t('status.starting', { provider: targetSelection })}`,
       );
 
+      const engineSession = new EngineSession({
+        cwd,
+        conversationSession: session,
+        checkpoints,
+        externalSignal: controller.signal,
+      });
+
       try {
         const result = await runAgentLoop({
           userMessage,
@@ -532,6 +571,7 @@ export function App({
           checkpoints,
           allowFailover: true,
           signal: controller.signal,
+          engineSession,
           requestApproval,
           callbacks: {
             onStatusChange: (nextStatus) => {
@@ -669,6 +709,7 @@ export function App({
         const message = err instanceof Error ? err.message : String(err);
         appendSystem('error', t('sys.unexpectedError', { error: message }));
       } finally {
+        engineSession.dispose();
         abortControllerRef.current = null;
         streamItemIdRef.current = null;
         liveStepsRef.current = [];
@@ -762,7 +803,77 @@ export function App({
 
         case '/hooks': {
           const config = await loadHooksConfig(cwd);
-          appendSystem('info', formatHooksSummary(config));
+          const count = countConfiguredHooks(config);
+          const trustStatus = await getWorkspaceTrustStatus(cwd);
+          const summary = formatHooksSummary(config);
+          appendSystem(
+            count > 0 && !trustStatus.trusted ? 'warning' : 'info',
+            count > 0 && !trustStatus.trusted
+              ? `${summary}\n${
+                  trustStatus.reason === 'hooks_changed'
+                    ? t('trust.hooksChanged', { count })
+                    : t('trust.hooksBlocked', { count })
+                }`
+              : summary,
+          );
+          return;
+        }
+
+        case '/trust': {
+          const sub = arg.toLowerCase();
+          const normPath = normalizeWorkspacePath(cwd);
+          if (sub === 'revoke' || sub === 'off') {
+            const revoked = await revokeWorkspaceTrust(cwd);
+            appendSystem(
+              revoked ? 'info' : 'warning',
+              revoked
+                ? t('trust.revoked', { path: normPath })
+                : t('trust.notTrustedYet', { path: normPath }),
+            );
+            return;
+          }
+          if (sub === 'status') {
+            const trustStatus = await getWorkspaceTrustStatus(cwd);
+            const hooksCfg = await loadHooksConfig(cwd);
+            const hooksCount = countConfiguredHooks(hooksCfg);
+            appendSystem(
+              trustStatus.trusted ? 'success' : 'warning',
+              trustStatus.trusted
+                ? t('trust.trusted', { path: normPath })
+                : trustStatus.reason === 'hooks_changed'
+                  ? t('trust.hooksChanged', { count: hooksCount })
+                  : trustStatus.reason === 'settings_changed'
+                    ? t('trust.settingsChanged', { path: normPath })
+                    : t('trust.untrusted', { path: normPath }),
+            );
+            return;
+          }
+          if (sub === 'grant' || sub === 'on') {
+            await trustWorkspace(cwd);
+            appendSystem('success', t('trust.granted', { path: normPath }));
+            triggerSuccess();
+            return;
+          }
+
+          const trustStatus = await getWorkspaceTrustStatus(cwd);
+          if (trustStatus.trusted) {
+            appendSystem('success', t('trust.trusted', { path: normPath }));
+            return;
+          }
+          const hooksCfg = await loadHooksConfig(cwd);
+          const hooksCount = countConfiguredHooks(hooksCfg);
+          const approved = await requestApproval({
+            kind: 'trust',
+            cwd: normPath,
+            hooksCount,
+          });
+          if (approved) {
+            await trustWorkspace(cwd);
+            appendSystem('success', t('trust.granted', { path: normPath }));
+            triggerSuccess();
+          } else {
+            appendSystem('info', t('trust.untrusted', { path: normPath }));
+          }
           return;
         }
 
@@ -1341,6 +1452,193 @@ export function App({
           return;
         }
 
+        case '/workflow': {
+          if (!arg) {
+            appendSystem('warning', '/workflow <goal>');
+            return;
+          }
+          setFeed((prev) => [
+            ...prev,
+            {
+              id: createId('user'),
+              kind: 'user',
+              text: `/workflow ${arg}`,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+          const controller = new AbortController();
+          abortControllerRef.current = controller;
+          const wfStartedAt = Date.now();
+          liveStepsRef.current = [];
+          setLiveSteps([]);
+          setLiveActivity('thinking');
+          setHasError(false);
+          setShowSuccess(false);
+          setIsBusy(true);
+          busyStartRef.current = wfStartedAt;
+          setElapsedMs(0);
+          const activeSkillsPrompt = await buildActiveSkillsPrompt(
+            cwd,
+            session.getActiveSkills(),
+          );
+          try {
+            const wfRes = await runTuiWorkflow(arg, {
+              cwd,
+              session,
+              checkpoints,
+              providers,
+              selection: selectedProvider,
+              permissionMode,
+              activeSkillsPrompt,
+              signal: controller.signal,
+              appendSystem,
+              setStatusText,
+              setActiveProvider,
+              setActiveRole,
+              setLiveActivity,
+              onLiveEvent: handleLiveEvent,
+              onStreamStart: (providerId, streamRole) => {
+                const id = createId('asst');
+                streamItemIdRef.current = id;
+                setFeed((prev) => [
+                  ...prev,
+                  {
+                    id,
+                    kind: 'assistant',
+                    provider: providerId,
+                    role: streamRole,
+                    text: '',
+                    streaming: true,
+                    timestamp: new Date().toISOString(),
+                  },
+                ]);
+              },
+              onStreamChunk: (chunk) => {
+                const id = streamItemIdRef.current;
+                if (!id) return;
+                setFeed((prev) =>
+                  prev.map((item) =>
+                    item.id === id && item.kind === 'assistant'
+                      ? { ...item, text: item.text + chunk }
+                      : item,
+                  ),
+                );
+              },
+              onStreamEnd: (_providerId, fullText) => {
+                const id = streamItemIdRef.current;
+                streamItemIdRef.current = null;
+                if (!id) return;
+                setFeed((prev) =>
+                  prev.map((item) =>
+                    item.id === id && item.kind === 'assistant'
+                      ? { ...item, text: fullText, streaming: false }
+                      : item,
+                  ),
+                );
+              },
+              onToolResult: (call, toolResult) => {
+                setFeed((prev) => [
+                  ...prev,
+                  {
+                    id: createId('tool'),
+                    kind: 'tool',
+                    name: call.name,
+                    ok: toolResult.ok,
+                    summary: toolResult.filePath ?? '',
+                    output: toolResult.output,
+                    diff: toolResult.diff,
+                    filePath: toolResult.filePath,
+                    timestamp: new Date().toISOString(),
+                  },
+                ]);
+              },
+              requestApproval,
+            });
+            const wfDurationMs = Date.now() - wfStartedAt;
+            const wfSteps = [...liveStepsRef.current];
+            if (wfSteps.length > 0) {
+              lastTraceRef.current = {
+                provider: activeProvider,
+                role: 'default',
+                ok: wfRes.ok && !wfRes.cancelled,
+                totalDurationMs: wfDurationMs,
+                steps: wfSteps,
+                createdAt: new Date().toISOString(),
+              };
+              setFeed((prev) => [
+                ...prev,
+                {
+                  id: createId('trace'),
+                  kind: 'trace_summary',
+                  ok: wfRes.ok && !wfRes.cancelled,
+                  durationMs: wfDurationMs,
+                  stepCount: wfSteps.length,
+                  timestamp: new Date().toISOString(),
+                },
+              ]);
+            }
+            if (wfRes.ok) {
+              triggerSuccess();
+            } else if (!wfRes.cancelled && !wfRes.rejected) {
+              setHasError(true);
+            }
+          } finally {
+            abortControllerRef.current = null;
+            streamItemIdRef.current = null;
+            liveStepsRef.current = [];
+            setLiveSteps([]);
+            setPendingApproval(null);
+            setActiveRole('default');
+            setIsBusy(false);
+            busyStartRef.current = null;
+            setElapsedMs(0);
+            setStatusText(t('status.ready'));
+          }
+          return;
+        }
+
+        case '/verify': {
+          const controller = new AbortController();
+          abortControllerRef.current = controller;
+          liveStepsRef.current = [];
+          setLiveSteps([]);
+          setLiveActivity('testing');
+          setHasError(false);
+          setShowSuccess(false);
+          setIsBusy(true);
+          busyStartRef.current = Date.now();
+          setElapsedMs(0);
+          try {
+            const report = await runTuiVerification(arg, {
+              cwd,
+              permissionMode,
+              signal: controller.signal,
+              appendSystem,
+              setStatusText,
+              setActiveRole,
+              setLiveActivity,
+              onLiveEvent: handleLiveEvent,
+              requestApproval,
+            });
+            if (report.ok) {
+              triggerSuccess();
+            } else if (report.overallStatus === 'failed') {
+              setHasError(true);
+            }
+          } finally {
+            abortControllerRef.current = null;
+            liveStepsRef.current = [];
+            setLiveSteps([]);
+            setPendingApproval(null);
+            setActiveRole('default');
+            setIsBusy(false);
+            busyStartRef.current = null;
+            setElapsedMs(0);
+            setStatusText(t('status.ready'));
+          }
+          return;
+        }
+
         case '/code': {
           const activePlan = session.getActivePlan();
           if (!arg && !activePlan) {
@@ -1434,6 +1732,7 @@ export function App({
               activeSkillsPrompt,
               pinnedFilesPrompt: pinnedBundle.prompt,
               signal: controller.signal,
+              requestApproval,
             });
             lastArenaRef.current = arenaResult;
             const formatted = formatArenaComparison(arenaResult);
@@ -1478,7 +1777,20 @@ export function App({
               appendSystem('warning', '/sandbox apply <id>');
               return;
             }
-            const res = await sandboxes.applySandbox(sbTarget, checkpoints);
+            const permissionRules = await loadPermissionRules(cwd);
+            const res = await sandboxes.applySandbox(
+              sbTarget,
+              {
+                cwd,
+                autoApprove: permissionMode === 'auto',
+                permissionMode,
+                permissionRules,
+                session,
+                checkpoints,
+                requestApproval,
+              },
+              checkpoints,
+            );
             appendSystem(res.ok ? 'success' : 'warning', res.output);
             if (res.ok) triggerSuccess();
             return;
@@ -1525,8 +1837,8 @@ export function App({
               providers,
               selection: selectedProvider,
               session: sandboxSession,
-              autoApprove: true,
-              permissionMode: 'auto',
+              autoApprove: permissionMode === 'auto',
+              permissionMode,
               role: 'coder',
               activeSkillsPrompt,
               allowFailover: true,
@@ -1802,12 +2114,14 @@ export function App({
       }
     },
     [
+      activeProvider,
       appendSystem,
       applyLanguageSwitch,
       checkpoints,
       cwd,
       executeAgentTurn,
       handleExit,
+      handleLiveEvent,
       permissionMode,
       providers,
       refreshProviders,
@@ -1846,11 +2160,13 @@ export function App({
         setElapsedMs(0);
         setStatusText(t('status.shellRunning', { cmd: shellCmd }));
         try {
+          const permissionRules = await loadPermissionRules(cwd);
           const result = await runCommand(
             {
               cwd,
-              autoApprove: true,
-              permissionMode: 'auto',
+              autoApprove: permissionMode === 'auto',
+              permissionMode,
+              permissionRules,
               session,
               signal: controller.signal,
               requestApproval,

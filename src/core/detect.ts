@@ -3,6 +3,7 @@ import { constants as fsConstants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { planSafeSpawn } from './platform.js';
 import type { ProviderId, ProviderInfo } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -65,9 +66,11 @@ export async function findBinaryInPath(binary: string): Promise<string | null> {
 
 export async function probeVersion(binPath: string): Promise<string | null> {
   try {
-    const { stdout, stderr } = await execFileAsync(binPath, ['--version'], {
+    const plan = planSafeSpawn(binPath, ['--version']);
+    const { stdout, stderr } = await execFileAsync(plan.command, plan.args, {
       timeout: 2500,
       windowsHide: true,
+      shell: plan.shell,
       maxBuffer: 64 * 1024,
     });
     const combined = `${stdout}\n${stderr}`;

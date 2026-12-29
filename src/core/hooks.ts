@@ -2,6 +2,50 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { t } from './i18n.js';
+import { redactSecrets } from './secrets.js';
+import { getWorkspaceTrustStatus } from './trust.js';
+
+export const SAFE_HOOK_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'SystemRoot',
+  'ComSpec',
+  'USERPROFILE',
+  'PATHEXT',
+] as const;
+
+const MAX_HOOK_OUTPUT_BYTES = 64 * 1024;
+const HOOK_KILL_GRACE_MS = 500;
+
+function buildSafeHookEnv(
+  event: HookEvent,
+  payload: Record<string, unknown>,
+  toolName?: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_HOOK_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined) {
+      env[key] = val;
+    }
+  }
+  env.TRIKLY_HOOK_EVENT = event;
+  env.TRIKLY_TOOL_NAME = toolName ?? '';
+  env.TRIKLY_HOOK_PAYLOAD = redactSecrets(JSON.stringify(payload));
+  return env;
+}
 
 export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'Stop';
 
@@ -18,8 +62,17 @@ export interface HooksConfig {
 
 export interface HookRunResult {
   blocked: boolean;
+  skippedUntrusted?: boolean;
   reason?: string;
   outputs: string[];
+}
+
+export function countConfiguredHooks(config: HooksConfig): number {
+  return (
+    config.PreToolUse.length +
+    config.PostToolUse.length +
+    config.Stop.length
+  );
 }
 
 function normalizeRules(raw: unknown): HookRule[] {
@@ -84,45 +137,94 @@ function executeSingleHook(
   toolName?: string,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let truncated = false;
     let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
 
     const child = spawn(command, {
       cwd,
       shell: true,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        TRIKLY_HOOK_EVENT: event,
-        TRIKLY_TOOL_NAME: toolName ?? '',
-        TRIKLY_HOOK_PAYLOAD: JSON.stringify(payload),
-      },
+      env: buildSafeHookEnv(event, payload, toolName),
     });
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
 
     const timer = setTimeout(() => {
-      if (!settled) {
+      if (settled) return;
+      try {
         child.kill('SIGTERM');
+      } catch {
+        // Ignore.
       }
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore.
+        }
+      }, HOOK_KILL_GRACE_MS);
+      killTimer.unref?.();
     }, 15_000);
+    timer.unref?.();
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+    const appendBounded = (
+      chunk: Buffer,
+      target: Buffer[],
+      current: number,
+    ): number => {
+      if (current >= MAX_HOOK_OUTPUT_BYTES) {
+        truncated = true;
+        return current;
+      }
+      const remaining = MAX_HOOK_OUTPUT_BYTES - current;
+      if (chunk.length > remaining) {
+        target.push(chunk.subarray(0, remaining));
+        truncated = true;
+        return MAX_HOOK_OUTPUT_BYTES;
+      }
+      target.push(chunk);
+      return current + chunk.length;
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes = appendBounded(chunk, stdoutChunks, stdoutBytes);
     });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes = appendBounded(chunk, stderrChunks, stderrBytes);
     });
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve({ exitCode: 1, stdout, stderr: err.message });
+      cleanup();
+      resolve({
+        exitCode: 1,
+        stdout: redactSecrets(Buffer.concat(stdoutChunks).toString('utf8')),
+        stderr: redactSecrets(err.message),
+      });
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve({ exitCode: code ?? 1, stdout, stderr });
+      cleanup();
+      const suffix = truncated ? '\n[output hook troncato]' : '';
+      resolve({
+        exitCode: code ?? 1,
+        stdout: redactSecrets(Buffer.concat(stdoutChunks).toString('utf8') + suffix),
+        stderr: redactSecrets(Buffer.concat(stderrChunks).toString('utf8')),
+      });
     });
   });
 }
@@ -141,10 +243,25 @@ export async function runHooks(
     return { blocked: false, outputs: [] };
   }
 
+  // Never execute repository hooks unless the workspace is explicitly trusted
+  // and .trikly/hooks.json matches the authorized SHA-256 hash.
+  const trustStatus = await getWorkspaceTrustStatus(cwd);
+  if (!trustStatus.trusted) {
+    return {
+      blocked: false,
+      skippedUntrusted: true,
+      reason:
+        trustStatus.reason === 'hooks_changed'
+          ? t('trust.hooksChanged', { count: rules.length })
+          : t('trust.hooksBlocked', { count: rules.length }),
+      outputs: [],
+    };
+  }
+
   const outputs: string[] = [];
   for (const rule of rules) {
     const res = await executeSingleHook(cwd, rule.command, event, payload, toolName);
-    const combined = `${res.stderr}\n${res.stdout}`.trim();
+    const combined = redactSecrets(`${res.stderr}\n${res.stdout}`.trim());
     if (combined) {
       outputs.push(combined);
     }
@@ -163,7 +280,7 @@ export async function runHooks(
 
 export function formatHooksSummary(config: HooksConfig): string {
   const events: readonly HookEvent[] = ['PreToolUse', 'PostToolUse', 'Stop'];
-  const total = events.reduce((sum, ev) => sum + config[ev].length, 0);
+  const total = countConfiguredHooks(config);
   if (total === 0) {
     return t('hooks.empty');
   }

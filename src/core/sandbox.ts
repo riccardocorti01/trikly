@@ -1,8 +1,11 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { applyPatch, type PatchOperation } from '../engine/patch.js';
 import type { CheckpointManager } from './checkpoint.js';
+import { isSensitiveFilePath } from './secrets.js';
+import { resolveSafePath, type ToolContext } from './tools.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,28 +18,90 @@ export interface SandboxMeta {
   changedFiles: string[];
 }
 
+interface SandboxChangeEntry {
+  kind: 'created' | 'modified' | 'deleted' | 'renamed';
+  path: string;
+  fromPath?: string;
+}
+
 function makeSandboxId(): string {
   const now = new Date();
   const pad = (n: number, len = 2) => String(n).padStart(len, '0');
-  const stamp = [
-    now.getHours(),
-    now.getMinutes(),
-    now.getSeconds(),
-  ]
+  const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()]
     .map((n) => pad(n))
     .join('');
   const rand = Math.random().toString(36).slice(2, 5);
   return `${stamp}-${rand}`;
 }
 
-function resolveInside(root: string, relPath: string): string {
-  const resolvedRoot = path.resolve(root);
-  const resolved = path.resolve(resolvedRoot, relPath);
-  const rel = path.relative(resolvedRoot, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Percorso fuori dalla directory: ${relPath}`);
+function isInternalPath(relPath: string): boolean {
+  const posix = relPath.split(path.sep).join('/');
+  return (
+    posix === '.trikly' ||
+    posix.startsWith('.trikly/') ||
+    posix === '.git' ||
+    posix.startsWith('.git/')
+  );
+}
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  const sample = Math.min(buf.length, 4096);
+  for (let i = 0; i < sample; i += 1) {
+    if (buf[i] === 0) return true;
   }
-  return resolved;
+  return false;
+}
+
+async function fileExists(absPath: string): Promise<boolean> {
+  try {
+    await lstat(absPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z` in the sandbox worktree so spaces,
+ * special characters, deletions, and renames are captured losslessly.
+ */
+function parseSandboxPorcelainZ(stdout: string): SandboxChangeEntry[] {
+  const entries: SandboxChangeEntry[] = [];
+  if (!stdout) return entries;
+
+  const tokens = stdout.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) continue;
+    const code = token.slice(0, 2);
+    const primaryPath = token.slice(3);
+    if (!primaryPath) continue;
+
+    if (code[0] === 'R' || code[0] === 'C') {
+      const sourcePath = tokens[i + 1] ?? '';
+      i += 1;
+      if (!isInternalPath(primaryPath) && (!sourcePath || !isInternalPath(sourcePath))) {
+        if (code[0] === 'R' && sourcePath) {
+          entries.push({ kind: 'renamed', fromPath: sourcePath, path: primaryPath });
+        } else {
+          entries.push({ kind: 'created', path: primaryPath });
+        }
+      }
+      continue;
+    }
+
+    if (isInternalPath(primaryPath)) continue;
+
+    if (code === '??' || code === 'A ' || code === ' A' || code === 'AM') {
+      entries.push({ kind: 'created', path: primaryPath });
+    } else if (code === ' D' || code === 'D ' || code === 'AD') {
+      entries.push({ kind: 'deleted', path: primaryPath });
+    } else {
+      entries.push({ kind: 'modified', path: primaryPath });
+    }
+  }
+
+  return entries;
 }
 
 export class SandboxManager {
@@ -93,26 +158,25 @@ export class SandboxManager {
     }
   }
 
+  private async scanSandboxEntries(dirPath: string): Promise<SandboxChangeEntry[]> {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+      { cwd: dirPath, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
+    );
+    return parseSandboxPorcelainZ(stdout);
+  }
+
   public async refreshSandboxChanges(id: string): Promise<string[]> {
     const index = await this.readIndex();
     const entry = index.find((item) => item.id === id);
     if (!entry) return [];
 
     try {
-      const { stdout } = await execFileAsync(
-        'git',
-        ['status', '--porcelain'],
-        { cwd: entry.dirPath, windowsHide: true },
+      const changes = await this.scanSandboxEntries(entry.dirPath);
+      const changed = changes.map((c) =>
+        c.kind === 'renamed' && c.fromPath ? `${c.fromPath} -> ${c.path}` : c.path,
       );
-      const changed = stdout
-        .split(/\r?\n/)
-        .map((line) => line.slice(3).trim())
-        .filter(
-          (file) =>
-            file.length > 0 &&
-            !file.startsWith('.trikly/') &&
-            !file.startsWith('.git/'),
-        );
 
       entry.changedFiles = changed;
       await this.writeIndex(index);
@@ -127,9 +191,20 @@ export class SandboxManager {
     return [...index].reverse();
   }
 
+  /**
+   * Applies changes from a sandbox worktree into the main workspace strictly
+   * through `PatchEngine` (`applyPatch`), enforcing:
+   * - sensitive-file blocking
+   * - safe path & symlink checks
+   * - permission mode & Workspace Trust
+   * - binary Buffer integrity, create/edit/delete/rename
+   * - CheckpointManager v2 snapshots & rollback
+   * - RepoAnalyzer cache invalidation
+   */
   public async applySandbox(
     id: string,
-    checkpoints?: CheckpointManager,
+    toolCtx: ToolContext,
+    checkpointsOverride?: CheckpointManager,
   ): Promise<{ ok: boolean; appliedFiles: string[]; output: string }> {
     const index = await this.readIndex();
     const entry = this.findEntry(index, id);
@@ -141,8 +216,18 @@ export class SandboxManager {
       };
     }
 
-    const changedFiles = await this.refreshSandboxChanges(entry.id);
-    if (changedFiles.length === 0) {
+    let changes: SandboxChangeEntry[];
+    try {
+      changes = await this.scanSandboxEntries(entry.dirPath);
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        appliedFiles: [],
+        output: `Impossibile leggere le modifiche della sandbox ${entry.id}: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    if (changes.length === 0) {
       return {
         ok: false,
         appliedFiles: [],
@@ -150,46 +235,130 @@ export class SandboxManager {
       };
     }
 
-    const appliedFiles: string[] = [];
-    checkpoints?.beginTurn(`sandbox apply ${entry.id}`);
-
-    try {
-      for (const relFile of changedFiles) {
-        if (relFile.startsWith('.git/') || relFile.startsWith('.trikly/')) {
-          continue;
-        }
-        const srcPath = resolveInside(entry.dirPath, relFile);
-        const dstPath = resolveInside(this.cwd, relFile);
-        const nextContent = await readFile(srcPath, 'utf8');
-
-        try {
-          const prevContent = await readFile(dstPath, 'utf8');
-          await checkpoints?.captureBeforeEdit(relFile, prevContent);
-        } catch {
-          // New file created in sandbox: no previous content to snapshot.
-        }
-
-        await mkdir(path.dirname(dstPath), { recursive: true });
-        await writeFile(dstPath, nextContent, 'utf8');
-        appliedFiles.push(relFile);
+    const operations: PatchOperation[] = [];
+    for (const change of changes) {
+      // Early sensitive-file guard before reading any bytes from the sandbox.
+      if (
+        isSensitiveFilePath(change.path) ||
+        (change.fromPath && isSensitiveFilePath(change.fromPath))
+      ) {
+        return {
+          ok: false,
+          appliedFiles: [],
+          output: `Applicazione sandbox bloccata: file sensibile protetto (${change.fromPath ?? change.path}).`,
+        };
       }
 
-      const cp = checkpoints?.endTurn();
-      const cpNote = cp ? ` Checkpoint: ${cp.id} (usa /undo per annullare).` : '';
-      return {
-        ok: true,
-        appliedFiles,
-        output: `Applicate ${appliedFiles.length} modifiche dalla sandbox ${entry.id}: ${appliedFiles.join(', ')}.${cpNote}`,
-      };
-    } catch (err: unknown) {
-      checkpoints?.endTurn();
-      const message = err instanceof Error ? err.message : String(err);
+      if (change.kind === 'deleted') {
+        operations.push({ type: 'delete_file', path: change.path });
+        continue;
+      }
+
+      // Validate source file inside sandbox strictly (no symlinks, no traversal).
+      let srcAbs: string;
+      try {
+        const rawSrc = path.resolve(entry.dirPath, change.path);
+        const linfo = await lstat(rawSrc);
+        if (linfo.isSymbolicLink()) {
+          return {
+            ok: false,
+            appliedFiles: [],
+            output: `Applicazione sandbox bloccata: symlink non consentito (${change.path}).`,
+          };
+        }
+        srcAbs = resolveSafePath(entry.dirPath, change.path);
+        const sinfo = await stat(srcAbs);
+        if (!sinfo.isFile()) {
+          return {
+            ok: false,
+            appliedFiles: [],
+            output: `Applicazione sandbox bloccata: percorso non è un file regolare (${change.path}).`,
+          };
+        }
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          appliedFiles: [],
+          output: `Errore validazione file sandbox (${change.path}): ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+
+      const contentBuffer = await readFile(srcAbs);
+      const binary = isBinaryBuffer(contentBuffer);
+      const content = binary ? '' : contentBuffer.toString('utf8');
+
+      if (change.kind === 'renamed' && change.fromPath) {
+        // Check if renamed file is byte-identical to main workspace source.
+        let identicalToMainSource = false;
+        try {
+          const mainFromAbs = resolveSafePath(this.cwd, change.fromPath);
+          const mainFromBuf = await readFile(mainFromAbs);
+          identicalToMainSource = mainFromBuf.equals(contentBuffer);
+        } catch {
+          identicalToMainSource = false;
+        }
+
+        if (identicalToMainSource) {
+          operations.push({
+            type: 'rename_file',
+            from: change.fromPath,
+            to: change.path,
+          });
+        } else {
+          operations.push({ type: 'delete_file', path: change.fromPath });
+          operations.push({
+            type: 'create_file',
+            path: change.path,
+            content,
+            contentBuffer,
+          });
+        }
+        continue;
+      }
+
+      const mainDstAbs = path.resolve(this.cwd, change.path);
+      if (await fileExists(mainDstAbs)) {
+        operations.push({
+          type: 'replace_file',
+          path: change.path,
+          content,
+          contentBuffer,
+        });
+      } else {
+        operations.push({
+          type: 'create_file',
+          path: change.path,
+          content,
+          contentBuffer,
+        });
+      }
+    }
+
+    const checkpoints = checkpointsOverride ?? toolCtx.checkpoints;
+    const effectiveCtx: ToolContext = {
+      ...toolCtx,
+      cwd: this.cwd,
+      checkpoints,
+    };
+
+    checkpoints?.beginTurn(`sandbox apply ${entry.id}`);
+    const patchRes = await applyPatch(effectiveCtx, operations);
+    const cp = checkpoints?.endTurn();
+
+    if (!patchRes.ok) {
       return {
         ok: false,
-        appliedFiles,
-        output: `Errore durante apply sandbox ${entry.id}: ${message}`,
+        appliedFiles: [],
+        output: `Sandbox ${entry.id} non applicata: ${patchRes.output}`,
       };
     }
+
+    const cpNote = cp ? ` Checkpoint: ${cp.id} (usa /undo per annullare).` : '';
+    return {
+      ok: true,
+      appliedFiles: patchRes.appliedFiles,
+      output: `Applicate ${patchRes.appliedFiles.length} modifiche dalla sandbox ${entry.id}: ${patchRes.appliedFiles.join(', ')}.${cpNote}`,
+    };
   }
 
   public async dropSandbox(

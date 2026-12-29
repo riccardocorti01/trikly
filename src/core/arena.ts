@@ -1,6 +1,6 @@
 import { getLanguageSystemInstruction, t } from './i18n.js';
-import { runProviderStream } from './router.js';
-import type { ProviderId, ProviderInfo } from './types.js';
+import { buildProviderInvocation, runProviderStream } from './router.js';
+import type { PendingApprovalInput, ProviderId, ProviderInfo } from './types.js';
 
 export interface ArenaEntry {
   provider: ProviderId;
@@ -8,6 +8,7 @@ export interface ArenaEntry {
   durationMs: number;
   summary: string;
   output: string;
+  readOnlyEnforced?: boolean;
   error?: string;
 }
 
@@ -26,6 +27,7 @@ export interface RunArenaOptions {
   pinnedFilesPrompt?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  requestApproval?: (approval: PendingApprovalInput) => Promise<boolean>;
 }
 
 function summarizeOutput(text: string): string {
@@ -69,8 +71,50 @@ export async function runArena(options: RunArenaOptions): Promise<ArenaResult> {
   promptSections.push(`[TASK]\n${options.task}`);
   const fullPrompt = promptSections.join('\n\n---\n\n');
 
+  // 1. Check native read-only enforcement and request approvals SEQUENTIALLY
+  // so multiple unguarded providers never collide on a single UI prompt.
+  const preRejected = new Map<ProviderId, ArenaEntry>();
+  const approvedToRun: Array<{ provider: ProviderInfo; readOnlyEnforced: boolean }> = [];
+
+  for (const provider of connected) {
+    let previewEnforced = false;
+    try {
+      previewEnforced = buildProviderInvocation(provider, fullPrompt, {
+        enforceReadOnly: true,
+      }).readOnlyEnforced;
+    } catch {
+      previewEnforced = false;
+    }
+
+    if (!previewEnforced) {
+      const approved = options.requestApproval
+        ? await options.requestApproval({
+            kind: 'command',
+            command: `[arena: read-only non garantito su ${provider.id} (TRIKLY_*_ARGS)]`,
+            cwd: options.cwd,
+          })
+        : false;
+      if (!approved) {
+        const msg = `Esecuzione annullata: read-only nativo non garantito su ${provider.id} (override TRIKLY_*_ARGS attivo).`;
+        preRejected.set(provider.id, {
+          provider: provider.id,
+          ok: false,
+          durationMs: 0,
+          summary: msg,
+          output: '',
+          readOnlyEnforced: false,
+          error: msg,
+        });
+        continue;
+      }
+    }
+
+    approvedToRun.push({ provider, readOnlyEnforced: previewEnforced });
+  }
+
+  // 2. Run all authorized providers in parallel.
   const settled = await Promise.allSettled(
-    connected.map(async (provider): Promise<ArenaEntry> => {
+    approvedToRun.map(async ({ provider, readOnlyEnforced }): Promise<ArenaEntry> => {
       const start = Date.now();
       const res = await runProviderStream({
         provider,
@@ -78,6 +122,7 @@ export async function runArena(options: RunArenaOptions): Promise<ArenaResult> {
         cwd: options.cwd,
         signal: options.signal,
         timeoutMs: options.timeoutMs ?? 90_000,
+        enforceReadOnly: true,
       });
       const durationMs = Date.now() - start;
       const output = res.stdout.trim();
@@ -88,6 +133,7 @@ export async function runArena(options: RunArenaOptions): Promise<ArenaResult> {
           durationMs,
           summary: summarizeOutput(output),
           output,
+          readOnlyEnforced,
         };
       }
       return {
@@ -96,25 +142,43 @@ export async function runArena(options: RunArenaOptions): Promise<ArenaResult> {
         durationMs,
         summary: res.error ?? 'errore',
         output,
+        readOnlyEnforced,
         error: res.error ?? (res.stderr.trim() || 'Errore sconosciuto'),
       };
     }),
   );
 
-  const entries: ArenaEntry[] = settled.map((item, idx) => {
-    const providerId = connected[idx]?.id ?? 'agy';
+  const ranEntries = new Map<ProviderId, ArenaEntry>();
+  settled.forEach((item, idx) => {
+    const providerId = approvedToRun[idx]?.provider.id ?? 'agy';
     if (item.status === 'fulfilled') {
-      return item.value;
+      ranEntries.set(providerId, item.value);
+      return;
     }
     const reason =
       item.reason instanceof Error ? item.reason.message : String(item.reason);
-    return {
+    ranEntries.set(providerId, {
       provider: providerId,
       ok: false,
       durationMs: 0,
       summary: reason,
       output: '',
       error: reason,
+    });
+  });
+
+  const entries: ArenaEntry[] = connected.map((provider) => {
+    const rejected = preRejected.get(provider.id);
+    if (rejected) return rejected;
+    const ran = ranEntries.get(provider.id);
+    if (ran) return ran;
+    return {
+      provider: provider.id,
+      ok: false,
+      durationMs: 0,
+      summary: 'Errore sconosciuto',
+      output: '',
+      error: 'Errore sconosciuto',
     };
   });
 

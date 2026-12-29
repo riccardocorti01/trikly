@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectBinaryPath, PROVIDER_ORDER } from './detect.js';
+import { isWindowsBatchShim, planSafeSpawn, type SpawnPlan } from './platform.js';
+import { redactSecrets } from './secrets.js';
 import type { ProviderId, ProviderInfo, ProviderSelection } from './types.js';
 
 const DEFAULT_MAX_ARGV_BYTES = 32 * 1024;
@@ -13,8 +15,18 @@ export interface ProviderInvocation {
   command: string;
   args: string[];
   transport: 'argv' | 'stdin' | 'tempfile';
+  readOnlyEnforced: boolean;
   stdinPayload?: string;
   tempFilePath?: string;
+}
+
+export interface BuildInvocationOptions {
+  enforceReadOnly?: boolean;
+  /**
+   * Never place the prompt in argv (used for Windows `.cmd` shims, where argv is
+   * re-parsed by cmd.exe). The prompt goes through stdin or a temp file instead.
+   */
+  forceStdin?: boolean;
 }
 
 function getMaxArgvBytes(): number {
@@ -50,10 +62,13 @@ function parseEnvArgs(envVarName: string): string[] | null {
 export function buildProviderInvocation(
   provider: ProviderInfo,
   prompt: string,
+  options?: BuildInvocationOptions,
 ): ProviderInvocation {
   if (!provider.path) {
     throw new Error(`Provider ${provider.id} non disponibile nel PATH.`);
   }
+
+  const enforceReadOnly = options?.enforceReadOnly === true;
 
   const envMap: Record<ProviderId, string> = {
     agy: 'TRIKLY_AGY_ARGS',
@@ -69,56 +84,70 @@ export function buildProviderInvocation(
     const hasPromptPlaceholder = overrideArgs.some((arg) =>
       arg.includes('{{prompt}}'),
     );
+    // Custom override args cannot guarantee native read-only enforcement.
     return {
       command: provider.path,
       args: hasPromptPlaceholder ? expanded : [...expanded, prompt],
       transport: 'argv',
+      readOnlyEnforced: false,
     };
   }
 
   const promptBytes = Buffer.byteLength(prompt, 'utf8');
-  const useStdin = promptBytes > getMaxArgvBytes();
+  const useStdin = promptBytes > getMaxArgvBytes() || options?.forceStdin === true;
 
   switch (provider.id) {
-    case 'claude':
+    case 'claude': {
+      const roFlags = enforceReadOnly ? ['--permission-mode', 'plan'] : [];
       return useStdin
         ? {
             command: provider.path,
-            args: ['-p', '--output-format', 'text'],
+            args: ['-p', '--output-format', 'text', ...roFlags],
             transport: 'stdin',
+            readOnlyEnforced: enforceReadOnly,
             stdinPayload: prompt,
           }
         : {
             command: provider.path,
-            args: ['-p', prompt, '--output-format', 'text'],
+            args: ['-p', prompt, '--output-format', 'text', ...roFlags],
             transport: 'argv',
+            readOnlyEnforced: enforceReadOnly,
           };
-    case 'codex':
+    }
+    case 'codex': {
+      const roFlags = enforceReadOnly ? ['--sandbox', 'read-only'] : [];
       return useStdin
         ? {
             command: provider.path,
-            args: ['exec', '--skip-git-repo-check', '--color', 'never', '-'],
+            args: ['exec', ...roFlags, '--skip-git-repo-check', '--color', 'never', '-'],
             transport: 'stdin',
+            readOnlyEnforced: enforceReadOnly,
             stdinPayload: prompt,
           }
         : {
             command: provider.path,
-            args: ['exec', '--skip-git-repo-check', '--color', 'never', prompt],
+            args: ['exec', ...roFlags, '--skip-git-repo-check', '--color', 'never', prompt],
             transport: 'argv',
+            readOnlyEnforced: enforceReadOnly,
           };
-    case 'agy':
+    }
+    case 'agy': {
+      const roFlags = enforceReadOnly ? ['--mode', 'plan'] : [];
       return useStdin
         ? {
             command: provider.path,
-            args: ['-p', STDIN_PROMPT_INSTRUCTION],
+            args: [...roFlags, '-p', STDIN_PROMPT_INSTRUCTION],
             transport: 'tempfile',
+            readOnlyEnforced: enforceReadOnly,
             stdinPayload: prompt,
           }
         : {
             command: provider.path,
-            args: ['-p', prompt],
+            args: [...roFlags, '-p', prompt],
             transport: 'argv',
+            readOnlyEnforced: enforceReadOnly,
           };
+    }
   }
 }
 
@@ -143,6 +172,7 @@ export interface StreamRunOptions {
   cwd: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  enforceReadOnly?: boolean;
   onChunk?: (line: string, stream: 'stdout' | 'stderr') => void;
 }
 
@@ -171,13 +201,13 @@ export interface StreamRunResult {
 }
 
 function truncatePreview(text: string, maxLen = 300): string {
-  const clean = text.replace(/\r/g, '').trim();
+  const clean = redactSecrets(text.replace(/\r/g, '').trim());
   if (!clean) return '(vuoto)';
   return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
 }
 
 function truncateTail(text: string, maxLen = 300): string {
-  const clean = text.replace(/\r/g, '').trim();
+  const clean = redactSecrets(text.replace(/\r/g, '').trim());
   if (!clean) return '(vuoto)';
   return clean.length > maxLen ? `…${clean.slice(-maxLen)}` : clean;
 }
@@ -185,7 +215,7 @@ function truncateTail(text: string, maxLen = 300): string {
 function formatArgsForLog(args: readonly string[]): string {
   return args
     .map((arg) => {
-      const compact = arg.replace(/\s+/g, ' ').trim();
+      const compact = redactSecrets(arg.replace(/\s+/g, ' ').trim());
       return compact.length > 120
         ? JSON.stringify(`${compact.slice(0, 120)}…`)
         : JSON.stringify(compact);
@@ -234,7 +264,7 @@ function formatDebugSummary(params: {
     lines.push(`  stderr_tail: ${truncateTail(params.stderr, 300)}`);
   }
   if (params.note) {
-    lines.push(`  note: ${params.note}`);
+    lines.push(`  note: ${redactSecrets(params.note)}`);
   }
   return lines.join('\n');
 }
@@ -264,7 +294,10 @@ export async function runProviderStream(
 
   let invocation: ProviderInvocation;
   try {
-    invocation = buildProviderInvocation(provider, prompt);
+    invocation = buildProviderInvocation(provider, prompt, {
+      enforceReadOnly: options.enforceReadOnly,
+      forceStdin: isWindowsBatchShim(provider.path ?? ''),
+    });
   } catch (err: unknown) {
     const error = err instanceof Error ? err.message : String(err);
     const debugSummary = formatDebugSummary({
@@ -342,9 +375,11 @@ export async function runProviderStream(
   // (agy -p ignores piped stdin when a prompt argument is provided).
   if (invocation.transport === 'tempfile' && invocation.stdinPayload !== undefined) {
     const tempFile = await prepareLargePromptFile(cwd, invocation.stdinPayload);
+    const roFlags = options.enforceReadOnly ? ['--mode', 'plan'] : [];
     invocation = {
       ...invocation,
       args: [
+        ...roFlags,
         '-p',
         `Read the complete prompt and instructions from ${tempFile.relPath} and follow them completely.`,
       ],
@@ -365,10 +400,37 @@ export async function runProviderStream(
     let timeoutTimer: NodeJS.Timeout | undefined;
 
     const useStdinPipe = invocation.stdinPayload !== undefined;
-    const child = spawn(invocation.command, invocation.args, {
+    let spawnPlan: SpawnPlan;
+    try {
+      spawnPlan = planSafeSpawn(invocation.command, invocation.args);
+    } catch (err: unknown) {
+      settled = true;
+      if (invocation.tempFilePath) {
+        void rm(invocation.tempFilePath, { force: true }).catch(() => {});
+      }
+      resolve({
+        provider: provider.id,
+        ok: false,
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        signal: null,
+        aborted: false,
+        timedOut: false,
+        durationMs: Date.now() - startedAt,
+        command: invocation.command,
+        args: invocation.args,
+        cwd,
+        error: redactSecrets(err instanceof Error ? err.message : String(err)),
+      });
+      return;
+    }
+    const child = spawn(spawnPlan.command, spawnPlan.args, {
       cwd,
       stdio: useStdinPipe ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
       env: process.env,
+      shell: spawnPlan.shell,
+      windowsHide: true,
     });
 
     if (useStdinPipe && child.stdin) {
@@ -385,7 +447,7 @@ export async function runProviderStream(
       const parts = buffer.split(/\r?\n/);
       const remainder = parts.pop() ?? '';
       for (const line of parts) {
-        onChunk?.(`${line}\n`, stream);
+        onChunk?.(`${redactSecrets(line)}\n`, stream);
       }
       return remainder;
     };
@@ -468,8 +530,8 @@ export async function runProviderStream(
       resolve({
         provider: provider.id,
         ok: false,
-        stdout,
-        stderr,
+        stdout: redactSecrets(stdout),
+        stderr: redactSecrets(stderr),
         exitCode: null,
         signal: null,
         aborted,
@@ -489,10 +551,10 @@ export async function runProviderStream(
       cleanup();
 
       if (stdoutBuffer.length > 0) {
-        onChunk?.(stdoutBuffer, 'stdout');
+        onChunk?.(redactSecrets(stdoutBuffer), 'stdout');
       }
       if (stderrBuffer.length > 0) {
-        onChunk?.(stderrBuffer, 'stderr');
+        onChunk?.(redactSecrets(stderrBuffer), 'stderr');
       }
 
       const durationMs = Date.now() - startedAt;
@@ -530,8 +592,8 @@ export async function runProviderStream(
       resolve({
         provider: provider.id,
         ok,
-        stdout,
-        stderr,
+        stdout: redactSecrets(stdout),
+        stderr: redactSecrets(stderr),
         exitCode: code,
         signal: closeSignal,
         aborted,
@@ -555,6 +617,7 @@ export interface RoutePromptOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   allowFailover?: boolean;
+  enforceReadOnly?: boolean;
   onProviderStart?: (providerId: ProviderId) => void;
   onChunk?: (line: string, stream: 'stdout' | 'stderr', providerId: ProviderId) => void;
   onFallback?: (from: ProviderId, to: ProviderId, reason: string) => void;
@@ -658,6 +721,7 @@ export async function routePrompt(
       cwd: options.cwd,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
+      enforceReadOnly: options.enforceReadOnly,
       onChunk: (line, stream) => options.onChunk?.(line, stream, candidate.id),
     });
 

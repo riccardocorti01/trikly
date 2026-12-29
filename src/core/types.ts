@@ -56,6 +56,11 @@ export type ToolName =
   | 'read_file'
   | 'search_code'
   | 'apply_edit'
+  | 'create_file'
+  | 'edit_file'
+  | 'delete_file'
+  | 'rename_file'
+  | 'apply_patch'
   | 'run_command'
   | 'undo_last_edit';
 
@@ -102,6 +107,20 @@ export type PendingApproval =
       stageAll: boolean;
       statusSummary: string;
       resolve: (approved: boolean) => void;
+    }
+  | {
+      kind: 'trust';
+      cwd: string;
+      hooksCount: number;
+      resolve: (approved: boolean) => void;
+    }
+  | {
+      kind: 'plan';
+      planId: string;
+      summary: string;
+      taskCount: number;
+      preview: string;
+      resolve: (approved: boolean) => void;
     };
 
 export type PendingApprovalInput =
@@ -127,6 +146,18 @@ export type PendingApprovalInput =
       message: string;
       stageAll: boolean;
       statusSummary: string;
+    }
+  | {
+      kind: 'trust';
+      cwd: string;
+      hooksCount: number;
+    }
+  | {
+      kind: 'plan';
+      planId: string;
+      summary: string;
+      taskCount: number;
+      preview: string;
     };
 
 export type SystemTone = 'info' | 'success' | 'warning' | 'error';

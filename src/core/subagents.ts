@@ -14,6 +14,11 @@ const ALL_TOOLS: readonly ToolName[] = [
   'read_file',
   'search_code',
   'apply_edit',
+  'create_file',
+  'edit_file',
+  'delete_file',
+  'rename_file',
+  'apply_patch',
   'run_command',
   'undo_last_edit',
 ];

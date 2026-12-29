@@ -1,24 +1,50 @@
 {
   "name": "trikly",
-  "version": "1.0.0",
-  "description": "Professional terminal coding agent TUI orchestrating agy, claude, and codex with local tools, checkpoints, sub-agents, and skills",
+  "version": "1.1.0",
+  "description": "AI Coding Agent with native multi-agent capabilities — orchestrating local agy, claude, and codex CLIs with PatchEngine, RepoAnalyzer, TaskPlanner, VerificationEngine, checkpoints, and Workspace Trust",
   "type": "module",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "bin": {
     "trikly": "dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/cli.js",
+    "./engine": "./dist/engine/index.js"
   },
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md"
   ],
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "multi-agent",
+    "cli",
+    "tui",
+    "ink",
+    "claude-code",
+    "codex",
+    "antigravity"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/riccardocorti01/trikly.git"
+  },
+  "homepage": "https://github.com/riccardocorti01/trikly#readme",
+  "bugs": {
+    "url": "https://github.com/riccardocorti01/trikly/issues"
+  },
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js",
+    "build": "tsc && node -e \"if(process.platform!=='win32')require('node:fs').chmodSync('dist/cli.js',0o755)\"",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build",
+    "test": "npm run build && node --test tests/*.test.mjs",
     "dev": "tsx src/cli.tsx",
     "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit"
