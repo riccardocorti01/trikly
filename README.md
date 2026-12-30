@@ -2,6 +2,8 @@
 
 > **AI Coding Agent with native multi-agent capabilities** — orchestrating your locally authenticated `agy` (Antigravity), `claude` (Claude Code), and `codex` (OpenAI Codex) CLIs from a fast, minimal purple terminal UI.
 
+https://github.com/user-attachments/assets/b8d5fc39-0ca5-4fa5-8022-40677fa322d9
+
 [![License](https://img.shields.io/badge/license-Apache--2.0-purple.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org)
 
