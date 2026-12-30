@@ -213,8 +213,9 @@ test('RepoAnalyzer protects sensitive files, handles symlinks/cycles/limits, and
     await writeFile(path.join(repo, 'src', 'a.ts'), 'export const a = 1;\n', 'utf8');
 
     // External symlink & cyclic symlink
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
     await symlink(path.join(outside, 'ext.ts'), path.join(repo, 'escape.ts'));
-    await symlink(repo, path.join(repo, 'loop-dir'));
+    await symlink(repo, path.join(repo, 'loop-dir'), dirLinkType);
 
     // Inaccessible directory (best-effort; root user on CI may still read)
     await chmod(lockedDir, 0o000);

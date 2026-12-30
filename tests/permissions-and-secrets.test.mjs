@@ -229,7 +229,8 @@ test('symlinks cannot bypass sensitive file checks or escape workspace, and brok
     // Symlink inside workspace -> outside file
     await symlink(path.join(outside, 'secret.txt'), path.join(workspace, 'escape.txt'));
     // Symlink inside workspace -> outside directory
-    await symlink(outside, path.join(workspace, 'escape-dir'));
+    const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+    await symlink(outside, path.join(workspace, 'escape-dir'), dirLinkType);
     // Broken symlink
     await symlink(path.join(workspace, 'does-not-exist.txt'), path.join(workspace, 'broken.txt'));
 

@@ -248,10 +248,11 @@ test('M1, M2, L2, L3: Header version matches package.json, /sandbox respects per
     readFile(path.resolve('src/ui/Header.tsx'), 'utf8'),
     readFile(path.resolve('src/ui/App.tsx'), 'utf8'),
   ]);
+  const normalizedAppSrc = appSrc.replace(/\r\n/g, '\n');
   assert.equal(headerSrc.includes('0.1.0'), false, 'Header.tsx must not hardcode 0.1.0');
   assert.ok(headerSrc.includes('APP_VERSION'));
-  assert.ok(appSrc.includes('lastTraceRef.current = {\n                provider: activeProvider'));
-  assert.ok(appSrc.includes('handleLiveEvent,\n      permissionMode,'));
+  assert.ok(normalizedAppSrc.includes('lastTraceRef.current = {\n                provider: activeProvider'));
+  assert.ok(normalizedAppSrc.includes('handleLiveEvent,\n      permissionMode,'));
 });
 
 test('M3 & M6: runCommand caps oversized output, redacts secrets, and enforces settings.json deny rules', async () => {

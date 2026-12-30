@@ -67,7 +67,10 @@ test('trusting workspace enables hooks, PreToolUse exit 2 blocks, and revoke re-
       JSON.stringify({
         PreToolUse: [
           { matcher: 'read_file', command: `echo ok > "${markerFile}"` },
-          { matcher: 'run_command', command: 'echo blocked-by-policy >&2; exit 2' },
+          {
+            matcher: 'run_command',
+            command: `"${process.execPath}" -e "console.error('blocked-by-policy'); process.exit(2);"`,
+          },
         ],
         PostToolUse: [],
         Stop: [],
