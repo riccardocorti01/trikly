@@ -6,10 +6,11 @@ function readPackageVersion(): string {
     const parsed = JSON.parse(readFileSync(pkgUrl, 'utf8')) as { version?: unknown };
     return typeof parsed.version === 'string' && parsed.version.trim().length > 0
       ? parsed.version.trim()
-      : '1.0.0';
+      : '1.1.0';
   } catch {
-    return '1.0.0';
+    return '1.1.0';
   }
 }
 
 export const APP_VERSION: string = readPackageVersion();
+export const VERSION: string = APP_VERSION;

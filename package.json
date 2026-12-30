@@ -4,6 +4,7 @@
   "description": "AI Coding Agent with native multi-agent capabilities — orchestrating local agy, claude, and codex CLIs with PatchEngine, RepoAnalyzer, TaskPlanner, VerificationEngine, checkpoints, and Workspace Trust",
   "type": "module",
   "license": "Apache-2.0",
+  "author": "Riccardo Corti <https://github.com/riccardocorti01>",
   "bin": {
     "trikly": "dist/cli.js"
   },
@@ -15,6 +16,7 @@
     "dist",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "CHANGELOG.md",
     "SECURITY.md"
   ],

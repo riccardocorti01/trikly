@@ -299,7 +299,7 @@ export class CheckpointManager {
       const rawBuf = Buffer.isBuffer(opts.originalContent)
         ? opts.originalContent
         : Buffer.from(opts.originalContent, 'utf8');
-      await writeFile(path.join(turnDir, backupFile), rawBuf);
+      await writeFile(path.join(turnDir, backupFile), rawBuf, { mode: 0o600 });
     }
 
     turn.capturedPaths.add(normalized);

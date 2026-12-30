@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectBinaryPath, PROVIDER_ORDER } from './detect.js';
 import { isWindowsBatchShim, planSafeSpawn, type SpawnPlan } from './platform.js';
@@ -159,7 +159,7 @@ async function prepareLargePromptFile(
   await mkdir(tmpDir, { recursive: true });
   const fileName = `prompt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.txt`;
   const absPath = path.join(tmpDir, fileName);
-  await writeFile(absPath, prompt, 'utf8');
+  await writeFile(absPath, prompt, { encoding: 'utf8', mode: 0o600 });
   return {
     absPath,
     relPath: path.posix.join('.trikly', 'tmp', fileName),
@@ -278,7 +278,9 @@ async function appendDebugLog(cwd: string, summary: string): Promise<void> {
   try {
     const dir = path.join(path.resolve(cwd), '.trikly');
     await mkdir(dir, { recursive: true });
-    await appendFile(path.join(dir, 'debug.log'), entry, 'utf8');
+    const logPath = path.join(dir, 'debug.log');
+    await appendFile(logPath, entry, 'utf8');
+    await chmod(logPath, 0o600).catch(() => {});
   } catch {
     // Debug logging must never break execution.
   }

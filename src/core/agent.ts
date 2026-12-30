@@ -531,6 +531,11 @@ export async function runAgentLoop(
         },
         onFallback: (from, to, reason) => {
           bus?.emit('provider:failover', { from, to, reason: redactSecrets(reason) });
+          if (streamStarted) {
+            callbacks?.onStreamEnd?.(from, streamedText);
+          }
+          streamedText = '';
+          streamStarted = false;
           callbacks?.onFallback?.(from, to, reason);
           callbacks?.onLiveEvent?.({
             kind: 'provider_switch',

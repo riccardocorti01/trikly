@@ -145,6 +145,12 @@ function getActionSubject(tool: ToolName, args: Record<string, unknown>): string
   if (tool === 'rename_file' && typeof args.from === 'string') {
     return `${tool}:${args.from}->${String(args.to ?? '')}`;
   }
+  if (tool === 'list_files' && typeof args.dir === 'string') {
+    return `${tool}:${args.dir}`;
+  }
+  if (tool === 'search_code' && typeof args.query === 'string') {
+    return `${tool}:${args.query}`;
+  }
   if (tool === 'run_command' && typeof args.command === 'string') {
     return `${tool}:${args.command}`;
   }

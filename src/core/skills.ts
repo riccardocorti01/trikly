@@ -265,32 +265,48 @@ export async function auditSkillDirectory(
   };
 }
 
-function normalizeGitHubUrl(input: string): { url: string; name: string } | null {
+export function normalizeGitHubUrl(input: string): { url: string; name: string } | null {
   const trimmed = input.trim();
+  const validSegment = (seg: string): boolean =>
+    /^[a-zA-Z0-9_.-]+$/.test(seg) && seg !== '.' && seg !== '..';
+
   if (/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(trimmed)) {
     const parts = trimmed.split('/');
-    const repo = parts[1] ?? '';
-    const name = sanitizeSkillName(repo);
+    const owner = parts[0] ?? '';
+    const repoRaw = (parts[1] ?? '').replace(/\.git$/i, '');
+    if (!validSegment(owner) || !validSegment(repoRaw)) return null;
+    const name = sanitizeSkillName(repoRaw);
     if (!name) return null;
     return {
-      url: `https://github.com/${trimmed.replace(/\.git$/i, '')}.git`,
+      url: `https://github.com/${owner}/${repoRaw}.git`,
       name,
     };
   }
 
-  if (trimmed.startsWith('https://github.com/')) {
-    const withoutQuery = trimmed.split('?')[0]?.split('#')[0] ?? trimmed;
-    const segments = withoutQuery.replace(/\/+$/, '').split('/');
-    const repo = segments[segments.length - 1] ?? '';
-    const name = sanitizeSkillName(repo);
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname.toLowerCase() !== 'github.com' ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    const segments = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/');
+    if (segments.length !== 2) return null;
+    const owner = segments[0] ?? '';
+    const repoRaw = (segments[1] ?? '').replace(/\.git$/i, '');
+    if (!validSegment(owner) || !validSegment(repoRaw)) return null;
+    const name = sanitizeSkillName(repoRaw);
     if (!name) return null;
-    const url = withoutQuery.endsWith('.git')
-      ? withoutQuery
-      : `${withoutQuery}.git`;
-    return { url, name };
+    return {
+      url: `https://github.com/${owner}/${repoRaw}.git`,
+      name,
+    };
+  } catch {
+    return null;
   }
-
-  return null;
 }
 
 export function buildSkillCloneArgs(

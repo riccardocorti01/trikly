@@ -88,6 +88,10 @@ for (let i = 0; i < args.length; i++) {
     initialProvider = value;
     continue;
   }
+  if (arg && arg.startsWith('-')) {
+    console.error(`Error: unknown option "${arg}". Run "trikly --help" for usage.`);
+    process.exit(1);
+  }
 }
 
 let terminalRestored = false;
