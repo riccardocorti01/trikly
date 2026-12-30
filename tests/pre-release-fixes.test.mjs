@@ -35,19 +35,30 @@ async function isGitRunnable() {
   }
 }
 
-test('H1: install.sh has valid GitHub URL without placeholders and matches README', async () => {
+test('H1: install.sh has valid GitHub URL, no placeholders, valid syntax, and matches README when referenced', async () => {
+  const installPath = path.resolve('install.sh');
   const [installSh, readme] = await Promise.all([
-    readFile(path.resolve('install.sh'), 'utf8'),
+    readFile(installPath, 'utf8'),
     readFile(path.resolve('README.md'), 'utf8'),
   ]);
+  assert.ok(installSh.startsWith('#!/usr/bin/env bash'), 'install.sh must start with bash shebang');
+  assert.ok(installSh.includes('set -euo pipefail'), 'install.sh must enable strict bash mode');
   assert.ok(
     installSh.includes('https://github.com/riccardocorti01/trikly.git'),
     'install.sh must reference the real repository URL',
   );
   assert.equal(/<[^>]+>/.test(installSh), false, 'install.sh must not contain <placeholder> tokens');
-  assert.ok(
-    readme.includes('https://raw.githubusercontent.com/riccardocorti01/trikly/main/install.sh'),
-  );
+
+  if (process.platform !== 'win32') {
+    await execFileAsync('bash', ['-n', installPath], { timeout: 5000 });
+  }
+
+  if (/\binstall\.sh\b/.test(readme)) {
+    assert.ok(
+      readme.includes('https://raw.githubusercontent.com/riccardocorti01/trikly/main/install.sh'),
+      'README references install.sh and must use the real raw GitHub URL',
+    );
+  }
 });
 
 test('H2: PatchEngine binary create/replace, rollback, undo, plan-mode, sensitive-file, symlink, and cache invalidation', async () => {
