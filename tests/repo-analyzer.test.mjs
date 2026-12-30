@@ -22,6 +22,8 @@ import {
   computeRepoFingerprint,
   defaultRepoAnalyzer,
   extractRelativeImportsJsTs,
+  getCanonicalRootAsync,
+  getCanonicalRootSync,
   isIgnoredByGitignore,
   parseGitignoreContent,
   parseGitPorcelainStatus,
@@ -916,5 +918,37 @@ test('B1: legacy undoLastEdit fallback restores file and invalidates RepoAnalyze
     es.dispose();
   } finally {
     await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Windows 8.3 canonicalization: getCanonicalRootSync matches getCanonicalRootAsync on real dirs, symlinks, and missing paths', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'trikly-ra-canon-'));
+  try {
+    const targetDir = path.join(base, 'workspace-real');
+    const linkDir = path.join(base, 'workspace-link');
+    await mkdir(targetDir, { recursive: true });
+    await symlink(
+      targetDir,
+      linkDir,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    // On Windows CI, os.tmpdir() uses 8.3 short paths (e.g. RUNNER~1);
+    // realpathSync.native must produce the exact same canonical root as fs/promises.realpath.
+    const syncRoot = getCanonicalRootSync(targetDir);
+    const asyncRoot = await getCanonicalRootAsync(targetDir);
+    assert.equal(syncRoot, asyncRoot);
+
+    const syncLink = getCanonicalRootSync(linkDir);
+    const asyncLink = await getCanonicalRootAsync(linkDir);
+    assert.equal(syncLink, asyncLink);
+    assert.equal(syncLink, syncRoot);
+
+    // Non-existent path falls back cleanly to path.resolve without throwing
+    const missing = path.join(base, 'does-not-exist');
+    assert.equal(getCanonicalRootSync(missing), path.resolve(missing));
+    assert.equal(await getCanonicalRootAsync(missing), path.resolve(missing));
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });

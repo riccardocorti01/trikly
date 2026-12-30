@@ -418,16 +418,20 @@ function toPosix(relPath: string): string {
   return (relPath || '.').split(path.sep).join('/');
 }
 
-function getCanonicalRootSync(cwd: string): string {
+export function getCanonicalRootSync(cwd: string): string {
   const abs = path.resolve(cwd);
   try {
-    return realpathSync(abs);
+    return realpathSync.native(abs);
   } catch {
-    return abs;
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
   }
 }
 
-async function getCanonicalRootAsync(cwd: string): Promise<string> {
+export async function getCanonicalRootAsync(cwd: string): Promise<string> {
   const abs = path.resolve(cwd);
   try {
     return await realpath(abs);

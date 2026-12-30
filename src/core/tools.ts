@@ -74,10 +74,18 @@ export function formatColoredDiff(unifiedDiff: string): string {
     .join('\n');
 }
 
+function safeRealpathSync(target: string): string {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    return realpathSync(target);
+  }
+}
+
 function getCanonicalRoot(cwd: string): string {
   const abs = path.resolve(cwd);
   try {
-    return realpathSync(abs);
+    return safeRealpathSync(abs);
   } catch {
     return abs;
   }
@@ -96,7 +104,7 @@ export function resolveSafePath(cwd: string, targetPath: string): string {
   const realRoot = getCanonicalRoot(cwd);
   let realTarget: string;
   try {
-    realTarget = realpathSync(lexResolved);
+    realTarget = safeRealpathSync(lexResolved);
   } catch {
     let isBrokenSymlink = false;
     try {
@@ -113,7 +121,7 @@ export function resolveSafePath(cwd: string, targetPath: string): string {
     realTarget = lexResolved;
     while (true) {
       try {
-        const ancestorReal = realpathSync(current);
+        const ancestorReal = safeRealpathSync(current);
         if (current !== lexRoot) {
           const ancestorRel = path.relative(realRoot, ancestorReal);
           if (ancestorRel.startsWith('..') || path.isAbsolute(ancestorRel)) {

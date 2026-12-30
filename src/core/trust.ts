@@ -34,9 +34,13 @@ export function getTrustStorePath(): string {
 export function normalizeWorkspacePath(cwd: string): string {
   const resolved = path.resolve(cwd);
   try {
-    return realpathSync(resolved);
+    return realpathSync.native(resolved);
   } catch {
-    return resolved;
+    try {
+      return realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
   }
 }
 
