@@ -86,6 +86,8 @@ import { LiveStatus } from './LiveStatus.js';
 import type { MascotMood } from './Mascot.js';
 import { PromptInput } from './PromptInput.js';
 import { StatusBar } from './StatusBar.js';
+import { TodoList } from './TodoList.js';
+import type { TodoListState } from './todoTracker.js';
 import { runTuiVerification, runTuiWorkflow } from './workflowRunner.js';
 
 export interface AppProps {
@@ -176,6 +178,7 @@ export function App({
   const [elapsedMs, setElapsedMs] = useState(0);
   const [liveSteps, setLiveSteps] = useState<LiveStep[]>([]);
   const [liveActivity, setLiveActivity] = useState<LiveActivity>('thinking');
+  const [todoState, setTodoState] = useState<TodoListState | null>(null);
   const [pendingApproval, setPendingApproval] =
     useState<PendingApproval | null>(null);
 
@@ -1497,6 +1500,7 @@ export function App({
               setActiveRole,
               setLiveActivity,
               onLiveEvent: handleLiveEvent,
+              onTodoChange: setTodoState,
               onStreamStart: (providerId, streamRole) => {
                 const id = createId('asst');
                 streamItemIdRef.current = id;
@@ -1587,6 +1591,7 @@ export function App({
             streamItemIdRef.current = null;
             liveStepsRef.current = [];
             setLiveSteps([]);
+            setTodoState(null);
             setPendingApproval(null);
             setActiveRole('default');
             setIsBusy(false);
@@ -1618,6 +1623,7 @@ export function App({
               setActiveRole,
               setLiveActivity,
               onLiveEvent: handleLiveEvent,
+              onTodoChange: setTodoState,
               requestApproval,
             });
             if (report.ok) {
@@ -1629,6 +1635,7 @@ export function App({
             abortControllerRef.current = null;
             liveStepsRef.current = [];
             setLiveSteps([]);
+            setTodoState(null);
             setPendingApproval(null);
             setActiveRole('default');
             setIsBusy(false);
@@ -2255,6 +2262,10 @@ export function App({
       </Box>
 
       <Box flexDirection="column" flexShrink={0}>
+        {todoState && todoState.items.length > 0 && !pendingApproval ? (
+          <TodoList state={todoState} maxVisible={rows <= 24 ? 4 : 6} />
+        ) : null}
+
         {isBusy && liveSteps.length > 0 && !pendingApproval ? (
           <LiveStatus
             mood={mood}
@@ -2263,11 +2274,15 @@ export function App({
             provider={activeProvider}
             elapsedMs={elapsedMs}
             steps={liveSteps}
+            maxSteps={todoState && todoState.items.length > 0 ? 3 : 5}
           />
         ) : null}
 
         {pendingApproval ? (
-          <ApprovalPrompt approval={pendingApproval} />
+          <ApprovalPrompt
+            approval={pendingApproval}
+            maxLines={Math.max(4, Math.min(12, Math.floor(rows * 0.4)))}
+          />
         ) : showLanguagePicker ? (
           <LanguagePicker
             currentLocale={getLocale()}

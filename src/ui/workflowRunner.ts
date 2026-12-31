@@ -1,5 +1,6 @@
 import type { LiveEventPayload } from '../core/agent.js';
 import type { CheckpointManager } from '../core/checkpoint.js';
+import { t } from '../core/i18n.js';
 import type { PermissionMode } from '../core/permissions.js';
 import type { SessionManager } from '../core/session.js';
 import type {
@@ -16,13 +17,17 @@ import type {
 import {
   defaultVerificationEngine,
   EngineSession,
-  formatVerificationReportForPrompt,
   formatWorkPlanForPrompt,
   runCodingWorkflow,
   type CodingWorkflowResult,
   type VerificationCheckKind,
   type VerificationReport,
 } from '../engine/index.js';
+import {
+  formatVerificationFinalReport,
+  formatWorkflowFinalReport,
+} from './executionReport.js';
+import { TodoTracker, type TodoListState } from './todoTracker.js';
 
 export interface TuiWorkflowBridge {
   cwd: string;
@@ -39,6 +44,7 @@ export interface TuiWorkflowBridge {
   setActiveRole: (role: AgentRole) => void;
   setLiveActivity: (activity: LiveActivity) => void;
   onLiveEvent: (event: LiveEventPayload) => void;
+  onTodoChange?: (state: TodoListState | null) => void;
   onStreamStart: (provider: ProviderId, role: AgentRole) => void;
   onStreamChunk: (chunk: string) => void;
   onStreamEnd: (provider: ProviderId, fullText: string) => void;
@@ -157,6 +163,12 @@ export async function runTuiWorkflow(
 
   attachEngineEventsToTui(engineSession, bridge);
 
+  const tracker = new TodoTracker(goal);
+  const detachTrackerBus = tracker.attachToBus(engineSession.events);
+  const unsubTracker = tracker.subscribe((state) => {
+    bridge.onTodoChange?.(state);
+  });
+
   try {
     const result = await runCodingWorkflow({
       cwd: bridge.cwd,
@@ -171,9 +183,10 @@ export async function runTuiWorkflow(
       activeSkillsPrompt: bridge.activeSkillsPrompt,
       requestToolApproval: bridge.requestApproval,
       requestPlanApproval: async (plan) => {
+        tracker.loadFromPlan(plan);
         const previewLines = formatWorkPlanForPrompt(plan)
           .split('\n')
-          .slice(0, 14)
+          .slice(0, 10)
           .join('\n');
         bridge.appendSystem('info', formatWorkPlanForPrompt(plan));
         const approved = await bridge.requestApproval({
@@ -185,7 +198,7 @@ export async function runTuiWorkflow(
         });
         return approved
           ? { action: 'approve' }
-          : { action: 'reject', reason: 'Piano rifiutato dall\'utente.' };
+          : { action: 'reject', reason: t('workflow.planRejected') };
       },
       agentCallbacks: {
         onStatusChange: bridge.setStatusText,
@@ -198,18 +211,20 @@ export async function runTuiWorkflow(
       },
     });
 
-    if (result.cancelled) {
-      bridge.appendSystem('warning', result.summary);
-    } else if (result.rejected) {
-      bridge.appendSystem('warning', result.summary);
-    } else if (result.ok) {
-      bridge.appendSystem('success', result.summary);
-    } else {
-      bridge.appendSystem('error', result.summary);
-    }
+    const finalReport = formatWorkflowFinalReport(result);
+    const tone: SystemTone =
+      finalReport.status === 'completed'
+        ? 'success'
+        : finalReport.status === 'failed'
+          ? 'error'
+          : 'warning';
+    bridge.appendSystem(tone, finalReport.text);
 
     return result;
   } finally {
+    unsubTracker();
+    detachTrackerBus();
+    bridge.onTodoChange?.(null);
     engineSession.dispose();
   }
 }
@@ -226,6 +241,7 @@ export async function runTuiVerification(
     | 'setActiveRole'
     | 'setLiveActivity'
     | 'onLiveEvent'
+    | 'onTodoChange'
     | 'requestApproval'
   >,
 ): Promise<VerificationReport> {
@@ -235,6 +251,13 @@ export async function runTuiVerification(
   });
   engineSession.start('verify');
   attachEngineEventsToTui(engineSession, bridge);
+
+  const tracker = new TodoTracker(t('todo.verifyProjectTitle'));
+  tracker.setStage('verify');
+  const detachTrackerBus = tracker.attachToBus(engineSession.events);
+  const unsubTracker = tracker.subscribe((state) => {
+    bridge.onTodoChange?.(state);
+  });
 
   try {
     const kinds = parseVerifyKindsArg(arg);
@@ -246,22 +269,26 @@ export async function runTuiVerification(
       events: engineSession.events,
       requestApproval: bridge.requestApproval,
     });
+    const finalReport = formatVerificationFinalReport(report);
     const tone: SystemTone =
-      report.overallStatus === 'passed'
+      finalReport.status === 'completed'
         ? 'success'
-        : report.overallStatus === 'failed'
+        : finalReport.status === 'failed'
           ? 'error'
           : 'warning';
-    bridge.appendSystem(tone, formatVerificationReportForPrompt(report));
+    bridge.appendSystem(tone, finalReport.text);
     if (!engineSession.isTerminal()) {
       if (report.overallStatus === 'cancelled') {
-        engineSession.cancel('Verifica annullata.');
+        engineSession.cancel(t('workflow.verifyCancelled'));
       } else {
         engineSession.complete(report.overallStatus);
       }
     }
     return report;
   } finally {
+    unsubTracker();
+    detachTrackerBus();
+    bridge.onTodoChange?.(null);
     engineSession.dispose();
   }
 }
